@@ -1,0 +1,503 @@
+use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
+
+use super::{
+    Lowerer, Scope, StmtKind, SwitchContext, Tok, child, children, direct_tokens, is_kind, offset,
+    single_child,
+};
+use crate::ir::types::TypeKind;
+use crate::ir::{ExprId, Initializer, Local, LocalStorage, StmtId};
+
+impl Lowerer<'_> {
+    pub(super) fn statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let at = offset(node);
+        match node.kind() {
+            CppKind::Syntax(K::CompoundStat) => self.compound_statement(node),
+            CppKind::Syntax(K::Declaration) => self.local_declaration(node),
+            CppKind::Syntax(K::TypedefDecl) => {
+                self.typedef_declaration(node)?;
+                Ok(self.add_stmt(StmtKind::Empty, at))
+            }
+            CppKind::Syntax(K::ExpressionStat) => {
+                let mut expressions = node.children();
+                let Some(expression) = expressions.next() else {
+                    return Ok(self.add_stmt(StmtKind::Empty, at));
+                };
+                if expressions.next().is_some() {
+                    return Err(self.error(node, "unsupported expression statement"));
+                }
+                let expression = self.expression(&expression)?;
+                Ok(self.add_stmt(StmtKind::Expr(expression), at))
+            }
+            CppKind::Syntax(K::EmptyStat) => Ok(self.add_stmt(StmtKind::Empty, at)),
+            CppKind::Syntax(K::IfStat) => self.if_statement(node),
+            CppKind::Syntax(K::WhileStat) => self.while_statement(node),
+            CppKind::Syntax(K::DoWhileStat) => self.do_while_statement(node),
+            CppKind::Syntax(K::ForStat) => self.for_statement(node),
+            CppKind::Syntax(K::SwitchStat) => self.switch_statement(node),
+            CppKind::Syntax(K::CaseStat) => self.case_statement(node),
+            CppKind::Syntax(K::DefaultStat) => self.default_statement(node),
+            CppKind::Syntax(K::BreakStat) => {
+                let Some(state) = &self.current else {
+                    return Err(self.error(node, "break outside a function"));
+                };
+                if state.loop_depth == 0 && state.switch_depth == 0 {
+                    return Err(self.error(node, "break outside a loop or switch"));
+                }
+                Ok(self.add_stmt(StmtKind::Break, at))
+            }
+            CppKind::Syntax(K::ContinueStat) => {
+                let Some(state) = &self.current else {
+                    return Err(self.error(node, "continue outside a function"));
+                };
+                if state.loop_depth == 0 {
+                    return Err(self.error(node, "continue outside a loop"));
+                }
+                Ok(self.add_stmt(StmtKind::Continue, at))
+            }
+            CppKind::Syntax(K::ReturnStat) => self.return_statement(node),
+            CppKind::Syntax(K::GotoStat) => {
+                let name = direct_tokens(node)
+                    .find(|token| token.kind() == CppKind::Token(Tok::Identifier))
+                    .map(|token| token.text().to_string())
+                    .ok_or_else(|| self.error(node, "goto needs a label"))?;
+                let Some(state) = self.current.as_mut() else {
+                    return Err(self.error(node, "goto outside a function"));
+                };
+                state.gotos.push((name.clone(), at));
+                Ok(self.add_stmt(StmtKind::Goto(name), at))
+            }
+            CppKind::Syntax(K::LabelStat) => {
+                let name = direct_tokens(node)
+                    .find(|token| token.kind() == CppKind::Token(Tok::Identifier))
+                    .map(|token| token.text().to_string())
+                    .ok_or_else(|| self.error(node, "label has no name"))?;
+                let Some(state) = self.current.as_mut() else {
+                    return Err(self.error(node, "label outside a function"));
+                };
+                if state.labels.insert(name.clone(), at).is_some() {
+                    return Err(self.error(node, format!("duplicate label {name}")));
+                }
+                Ok(self.add_stmt(StmtKind::Label(name), at))
+            }
+            _ => Err(self.error(node, format!("unsupported statement {:?}", node.kind()))),
+        }
+    }
+
+    fn compound_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let at = offset(node);
+        self.scopes.push(Scope::default());
+        let mut statements = Vec::new();
+        for child in node.children() {
+            if is_kind(&child, K::EmptyStat) {
+                continue;
+            }
+            match self.statement(&child) {
+                Ok(statement) => statements.push(statement),
+                Err(error) => {
+                    self.scopes.pop();
+                    return Err(error);
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(self.add_stmt(StmtKind::Block(statements), at))
+    }
+
+    fn local_declaration(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let at = offset(node);
+        let specs = child(node, K::DeclSpecifierSeq)
+            .ok_or_else(|| self.error(node, "local declaration has no type"))?;
+        let (base, storage) = self.parse_specifiers(&specs)?;
+        let initializers: Vec<_> = children(node, K::InitDeclarator).collect();
+        if storage.is_typedef {
+            for init in initializers {
+                let declarator = child(&init, K::Declarator)
+                    .ok_or_else(|| self.error(&init, "invalid typedef declarator"))?;
+                let (name, ty) = self.declarator_type(&declarator, base)?;
+                let name = name.ok_or_else(|| self.error(&declarator, "typedef needs a name"))?;
+                self.define_typedef(&name, ty, false)?;
+            }
+            return Ok(self.add_stmt(StmtKind::Empty, at));
+        }
+        if initializers.is_empty() {
+            return Ok(self.add_stmt(StmtKind::Empty, at));
+        }
+        let mut declarations = Vec::new();
+        for init in initializers {
+            let declarator = child(&init, K::Declarator)
+                .ok_or_else(|| self.error(&init, "invalid local declarator"))?;
+            let (name, raw_ty) = self.declarator_type(&declarator, base)?;
+            let name = name.ok_or_else(|| self.error(&declarator, "variable needs a name"))?;
+            let initializer = child(&init, K::Initializer);
+
+            if self.program.types.is_function(raw_ty) {
+                if initializer.is_some() {
+                    return Err(self.error(
+                        &init,
+                        "local function declaration cannot have an initializer",
+                    ));
+                }
+                self.add_function_declaration(&name, raw_ty, false, offset(&init), false)?;
+                continue;
+            }
+
+            if self
+                .scopes
+                .last()
+                .is_some_and(|scope| scope.vars.contains_key(&name))
+            {
+                return Err(self.error(&init, format!("duplicate local variable {name}")));
+            }
+
+            if storage.is_static {
+                let global =
+                    self.declare_static_local(&name, raw_ty, initializer.as_ref(), offset(&init))?;
+                let ty = self.program.globals[global].ty;
+                let local = self.program.locals.len();
+                self.program.locals.push(Local {
+                    name: name.clone(),
+                    ty,
+                    storage: LocalStorage::Global(global),
+                    offset: offset(&init),
+                });
+                self.scopes
+                    .last_mut()
+                    .expect("scope")
+                    .vars
+                    .insert(name, local);
+                declarations.push((local, None));
+                continue;
+            }
+
+            if storage.is_extern {
+                if initializer.is_some() {
+                    return Err(self.error(&init, "block-scope extern cannot have an initializer"));
+                }
+                let global = self.declare_global(&name, raw_ty, storage, None, offset(&init))?;
+                let ty = self.program.globals[global].ty;
+                let local = self.program.locals.len();
+                self.program.locals.push(Local {
+                    name: name.clone(),
+                    ty,
+                    storage: LocalStorage::Global(global),
+                    offset: offset(&init),
+                });
+                self.scopes
+                    .last_mut()
+                    .expect("scope")
+                    .vars
+                    .insert(name, local);
+                continue;
+            }
+
+            if !self.program.types.is_complete(raw_ty)
+                && !matches!(self.program.types.kind(raw_ty), TypeKind::Array(_, None))
+            {
+                return Err(self.error(
+                    &declarator,
+                    format!("variable {name} has an incomplete type"),
+                ));
+            }
+            let local = self.program.locals.len();
+            self.program.locals.push(Local {
+                name: name.clone(),
+                ty: raw_ty,
+                storage: LocalStorage::Stack,
+                offset: offset(&init),
+            });
+            self.scopes
+                .last_mut()
+                .expect("scope")
+                .vars
+                .insert(name, local);
+
+            let lowered: Option<Initializer> = if let Some(initializer) = initializer.as_ref() {
+                let (completed, init) = self.lower_initializer(initializer, raw_ty)?;
+                self.program.locals[local].ty = completed;
+                if !self.program.types.is_complete(completed) {
+                    return Err(self.error(&declarator, "local variable has an incomplete type"));
+                }
+                Some(init)
+            } else {
+                None
+            };
+            declarations.push((local, lowered));
+        }
+        Ok(self.add_stmt(StmtKind::Decl(declarations), at))
+    }
+
+    fn if_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let condition_node =
+            child(node, K::ParenExpr).ok_or_else(|| self.error(node, "if has no condition"))?;
+        let condition_expr = single_child(&condition_node)
+            .ok_or_else(|| self.error(&condition_node, "invalid condition"))?;
+        let condition = self.condition_expression(&condition_expr)?;
+        let then_node = node
+            .children()
+            .find(|child| !is_kind(child, K::ParenExpr) && !is_kind(child, K::ElseStat))
+            .ok_or_else(|| self.error(node, "if has no body"))?;
+        let then_branch = self.statement(&then_node)?;
+        let else_branch = if let Some(else_node) = child(node, K::ElseStat) {
+            let statement = else_node
+                .children()
+                .next()
+                .ok_or_else(|| self.error(&else_node, "else has no body"))?;
+            Some(self.statement(&statement)?)
+        } else {
+            None
+        };
+        Ok(self.add_stmt(
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            },
+            offset(node),
+        ))
+    }
+
+    fn while_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let condition_node =
+            child(node, K::ParenExpr).ok_or_else(|| self.error(node, "while has no condition"))?;
+        let condition_expr = single_child(&condition_node)
+            .ok_or_else(|| self.error(&condition_node, "invalid condition"))?;
+        let condition = self.condition_expression(&condition_expr)?;
+        let body_node = node
+            .children()
+            .find(|child| !is_kind(child, K::ParenExpr))
+            .ok_or_else(|| self.error(node, "while has no body"))?;
+        self.current.as_mut().expect("loop in function").loop_depth += 1;
+        let body = self.statement(&body_node);
+        self.current.as_mut().expect("loop in function").loop_depth -= 1;
+        Ok(self.add_stmt(
+            StmtKind::While {
+                condition,
+                body: body?,
+            },
+            offset(node),
+        ))
+    }
+
+    fn do_while_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let condition_node = child(node, K::ParenExpr)
+            .ok_or_else(|| self.error(node, "do-while has no condition"))?;
+        let condition_expr = single_child(&condition_node)
+            .ok_or_else(|| self.error(&condition_node, "invalid condition"))?;
+        let body_node = node
+            .children()
+            .find(|child| !is_kind(child, K::ParenExpr))
+            .ok_or_else(|| self.error(node, "do-while has no body"))?;
+        self.current.as_mut().expect("loop in function").loop_depth += 1;
+        let body = self.statement(&body_node);
+        self.current.as_mut().expect("loop in function").loop_depth -= 1;
+        let condition = self.condition_expression(&condition_expr)?;
+        Ok(self.add_stmt(
+            StmtKind::DoWhile {
+                body: body?,
+                condition,
+            },
+            offset(node),
+        ))
+    }
+
+    fn for_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let mut state = 0;
+        let mut init = None;
+        let mut condition = None;
+        let mut step = None;
+        let mut body = None;
+        self.scopes.push(Scope::default());
+        for element in node.children_with_tokens() {
+            if let Some(token) = element.as_token().cloned() {
+                if super::is_trivia(&token) {
+                    continue;
+                }
+                if token.kind() == CppKind::Token(Tok::Semicolon) && state < 2 {
+                    state += 1;
+                } else if token.kind() == CppKind::Token(Tok::RightParen) && state == 2 {
+                    state = 3;
+                }
+                continue;
+            }
+            let child = element.as_node().expect("node").clone();
+            let result = match state {
+                0 => self.statement(&child).map(|stmt| init = Some(stmt)),
+                1 => {
+                    let expression = if is_kind(&child, K::ExpressionStat) {
+                        single_child(&child)
+                            .ok_or_else(|| self.error(&child, "invalid for condition"))?
+                    } else {
+                        child
+                    };
+                    self.condition_expression(&expression)
+                        .map(|expr| condition = Some(expr))
+                }
+                2 => {
+                    let expression = if is_kind(&child, K::ExpressionStat) {
+                        single_child(&child)
+                            .ok_or_else(|| self.error(&child, "invalid for step"))?
+                    } else {
+                        child
+                    };
+                    self.expression(&expression).map(|expr| step = Some(expr))
+                }
+                _ => {
+                    self.current.as_mut().expect("loop in function").loop_depth += 1;
+                    let lowered = self.statement(&child);
+                    self.current.as_mut().expect("loop in function").loop_depth -= 1;
+                    lowered.map(|stmt| body = Some(stmt))
+                }
+            };
+            if let Err(error) = result {
+                self.scopes.pop();
+                return Err(error);
+            }
+        }
+        self.scopes.pop();
+        let body = body.ok_or_else(|| self.error(node, "for has no body"))?;
+        Ok(self.add_stmt(
+            StmtKind::For {
+                init,
+                condition,
+                step,
+                body,
+            },
+            offset(node),
+        ))
+    }
+
+    fn switch_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let condition_node =
+            child(node, K::ParenExpr).ok_or_else(|| self.error(node, "switch has no value"))?;
+        let condition_expr = single_child(&condition_node)
+            .ok_or_else(|| self.error(&condition_node, "invalid switch value"))?;
+        let value = self.expression(&condition_expr)?;
+        let value = rvalue_expr(self, value);
+        if !self.program.types.is_integer(self.ty_of(value)) {
+            return Err(self.error(&condition_expr, "switch value must have integer type"));
+        }
+        let body_nodes: Vec<_> = node
+            .children()
+            .filter(|child| !is_kind(child, K::ParenExpr))
+            .collect();
+        if body_nodes.is_empty() {
+            return Err(self.error(node, "switch has no body"));
+        }
+        self.switch_stack.push(SwitchContext::default());
+        self.current
+            .as_mut()
+            .expect("switch in function")
+            .switch_depth += 1;
+        self.scopes.push(Scope::default());
+        let mut statements = Vec::with_capacity(body_nodes.len());
+        let mut result = Ok(());
+        for body_node in &body_nodes {
+            match self.statement(body_node) {
+                Ok(statement) => statements.push(statement),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.scopes.pop();
+        self.current
+            .as_mut()
+            .expect("switch in function")
+            .switch_depth -= 1;
+        let context = self.switch_stack.pop().expect("switch context");
+        result?;
+        let body = self.add_stmt(StmtKind::Block(statements), offset(node));
+        Ok(self.add_stmt(
+            StmtKind::Switch {
+                value,
+                cases: context.cases,
+                default: context.default,
+                body,
+            },
+            offset(node),
+        ))
+    }
+
+    fn case_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        if self.switch_stack.is_empty() {
+            return Err(self.error(node, "case label outside a switch"));
+        }
+        let expression = node
+            .children()
+            .next()
+            .ok_or_else(|| self.error(node, "case label has no value"))?;
+        let expr = self.expression(&expression)?;
+        let value = self.const_int(expr)?;
+        let value = i64::try_from(value)
+            .map_err(|_| self.error(node, "case value is out of range for 64-bit targets"))?;
+        if self
+            .switch_stack
+            .last()
+            .is_some_and(|switch| switch.cases.iter().any(|(existing, _)| *existing == value))
+        {
+            return Err(self.error(node, format!("duplicate case value {value}")));
+        }
+        let label = self.new_label("case");
+        self.switch_stack
+            .last_mut()
+            .expect("switch context")
+            .cases
+            .push((value, label.clone()));
+        Ok(self.add_stmt(StmtKind::Label(label), offset(node)))
+    }
+
+    fn default_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let label = self.new_label("default");
+        let Some(switch) = self.switch_stack.last_mut() else {
+            return Err(self.error(node, "default label outside a switch"));
+        };
+        if switch.default.is_some() {
+            return Err(self.error(node, "duplicate default label"));
+        }
+        switch.default = Some(label.clone());
+        Ok(self.add_stmt(StmtKind::Label(label), offset(node)))
+    }
+
+    fn return_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
+        let result = self
+            .current
+            .as_ref()
+            .map(|state| state.result)
+            .ok_or_else(|| self.error(node, "return outside a function"))?;
+        let expression = node.children().next();
+        match (self.program.types.is_void(result), expression) {
+            (true, None) => Ok(self.add_stmt(StmtKind::Return(None), offset(node))),
+            (true, Some(expression)) => {
+                let value = self.expression(&expression)?;
+                let value = rvalue_expr(self, value);
+                if !self.program.types.is_void(self.ty_of(value)) {
+                    return Err(self.error(&expression, "void function cannot return a value"));
+                }
+                Ok(self.add_stmt(StmtKind::Return(Some(value)), offset(node)))
+            }
+            (false, Some(expression)) => {
+                let value = self.expression(&expression)?;
+                let value = rvalue_expr(self, value);
+                let value = self.convert_assignment(value, result, &expression)?;
+                Ok(self.add_stmt(StmtKind::Return(Some(value)), offset(node)))
+            }
+            (false, None) => Err(self.error(node, "return value is required")),
+        }
+    }
+
+    fn new_label(&mut self, prefix: &str) -> String {
+        let label = format!("__rcc_{prefix}_{}", self.label_counter);
+        self.label_counter += 1;
+        label
+    }
+}
+
+fn rvalue_expr(lowerer: &mut Lowerer<'_>, expression: ExprId) -> ExprId {
+    let ty = lowerer.ty_of(expression);
+    let Some(decayed) = lowerer.decay_type(ty) else {
+        return expression;
+    };
+    let offset = lowerer.expr_offset(expression);
+    lowerer.add_expr(crate::ir::ExprKind::Decay(expression), decayed, offset)
+}

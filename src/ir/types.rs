@@ -115,6 +115,73 @@ impl TypeTable {
         id
     }
 
+    pub fn add_record(&mut self, name: Option<String>, is_union: bool) -> RecordId {
+        let id = self.records.len();
+        self.records.push(Record {
+            name,
+            fields: Vec::new(),
+            size: 0,
+            align: 1,
+            is_union,
+            complete: false,
+        });
+        id
+    }
+
+    /// Compute member offsets and the aggregate size after all fields have been
+    /// parsed. Fields use interned type IDs, so no recursive type is materialized.
+    pub fn finish_record(&mut self, id: RecordId) -> Result<(), String> {
+        let fields = self.records[id].fields.clone();
+        let is_union = self.records[id].is_union;
+        if is_union {
+            let mut size = 0usize;
+            let mut align = 1usize;
+            for (index, field) in fields.iter().enumerate() {
+                let field_align = self.align_of(field.ty);
+                let field_size = self.size_of(field.ty).ok_or_else(|| {
+                    format!(
+                        "field {} has an incomplete or non-object type",
+                        field.name.as_deref().unwrap_or("<anonymous>")
+                    )
+                })?;
+                align = align.max(field_align);
+                size = size.max(field_size);
+                self.records[id].fields[index].offset = 0;
+            }
+            let record = &mut self.records[id];
+            record.size = round_up(size, align);
+            record.align = align;
+            record.complete = true;
+        } else {
+            let mut offset = 0usize;
+            let mut align = 1usize;
+            for (index, field) in fields.iter().enumerate() {
+                let field_align = self.align_of(field.ty);
+                let field_size = match self.kind(field.ty) {
+                    TypeKind::Array(element, None) => {
+                        let _ = self.size_of(*element);
+                        0
+                    }
+                    _ => self.size_of(field.ty).ok_or_else(|| {
+                        format!(
+                            "field {} has an incomplete or non-object type",
+                            field.name.as_deref().unwrap_or("<anonymous>")
+                        )
+                    })?,
+                };
+                align = align.max(field_align);
+                offset = round_up(offset, field_align);
+                self.records[id].fields[index].offset = offset;
+                offset = offset.checked_add(field_size).ok_or("record is too large")?;
+            }
+            let record = &mut self.records[id];
+            record.size = round_up(offset, align);
+            record.align = align;
+            record.complete = true;
+        }
+        Ok(())
+    }
+
     pub fn pointer_to(&mut self, pointee: TypeId) -> TypeId {
         self.intern(TypeKind::Pointer(pointee))
     }

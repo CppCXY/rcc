@@ -1,0 +1,1179 @@
+use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
+
+use super::support::{
+    builtin_callee_name, compound_operator, node_identifier, parse_char_literal,
+    parse_float_literal, parse_int_literal, promote_integer, usual_arithmetic,
+};
+use super::{
+    LocalStorage, Lowerer, Symbol, Tok, all_tokens, child, direct_tokens, is_kind, is_trivia,
+    offset, single_child,
+};
+use crate::ir::types::{TypeId, TypeKind};
+use crate::ir::{BinaryOp, ExprId, ExprKind, UnaryOp};
+
+impl Lowerer<'_> {
+    pub(super) fn condition_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let value = self.expression(node)?;
+        let value = self.rvalue(value);
+        let ty = self.ty_of(value);
+        if !(self.program.types.is_arithmetic(ty) || self.program.types.is_pointer(ty)) {
+            return Err(self.error(node, "condition must have scalar type"));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        match node.kind() {
+            CppKind::Syntax(K::LiteralExpr) => self.literal_expression(node),
+            CppKind::Syntax(K::IdentifierExpr) => self.identifier_expression(node),
+            CppKind::Syntax(K::ParenExpr) => {
+                let inner = single_child(node)
+                    .ok_or_else(|| self.error(node, "invalid parenthesized expression"))?;
+                self.expression(&inner)
+            }
+            CppKind::Syntax(K::UnaryExpr) => self.unary_expression(node),
+            CppKind::Syntax(K::BinaryExpr) => self.binary_expression(node),
+            CppKind::Syntax(K::TernaryExpr) => self.ternary_expression(node),
+            CppKind::Syntax(K::CastExpr) => self.cast_expression(node),
+            CppKind::Syntax(K::CallExpr) => self.call_expression(node),
+            CppKind::Syntax(K::IndexExpr) => self.index_expression(node),
+            CppKind::Syntax(K::MemberExpr | K::ArrowExpr) => self.member_expression(node),
+            CppKind::Syntax(K::SizeofExpr) => self.sizeof_expression(node, false),
+            _ => Err(self.error(node, format!("unsupported expression {:?}", node.kind()))),
+        }
+    }
+
+    fn literal_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let at = offset(node);
+        let tokens: Vec<_> = all_tokens(node).filter(|token| !is_trivia(token)).collect();
+        if !tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|token| token.kind() == CppKind::Token(Tok::StringLiteral))
+        {
+            let mut bytes = Vec::new();
+            for token in &tokens {
+                super::support::decode_string(token.text(), &mut bytes)
+                    .map_err(|e| self.error(node, e))?;
+            }
+            let len = bytes.len() + 1;
+            let char_ty = self.program.types.primitive(TypeKind::Char);
+            let ty = self.program.types.array_of(char_ty, Some(len));
+            return Ok(self.add_expr(ExprKind::String(bytes), ty, at));
+        }
+        if tokens.len() == 1 {
+            let token = &tokens[0];
+            match token.kind() {
+                CppKind::Token(Tok::IntegerLiteral) => {
+                    let (value, kind) =
+                        parse_int_literal(token.text()).map_err(|e| self.error(node, e))?;
+                    let ty = self.program.types.intern(kind);
+                    return Ok(self.add_expr(ExprKind::Int(value), ty, at));
+                }
+                CppKind::Token(Tok::FloatingLiteral) => {
+                    let (value, kind) =
+                        parse_float_literal(token.text()).map_err(|e| self.error(node, e))?;
+                    let ty = self.program.types.intern(kind);
+                    return Ok(self.add_expr(ExprKind::Float(value), ty, at));
+                }
+                CppKind::Token(Tok::CharLiteral) => {
+                    let value =
+                        parse_char_literal(token.text()).map_err(|e| self.error(node, e))?;
+                    let ty = self.int_ty();
+                    return Ok(self.add_expr(ExprKind::Int(value), ty, at));
+                }
+                CppKind::Token(Tok::TrueKeyword) => {
+                    let ty = self.int_ty();
+                    return Ok(self.add_expr(ExprKind::Int(1), ty, at));
+                }
+                CppKind::Token(Tok::FalseKeyword) => {
+                    let ty = self.int_ty();
+                    return Ok(self.add_expr(ExprKind::Int(0), ty, at));
+                }
+                _ => {}
+            }
+        }
+        Err(self.error(node, "unsupported literal"))
+    }
+
+    fn identifier_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let name = super::identifier(node).ok_or_else(|| self.error(node, "invalid identifier"))?;
+        self.resolve_identifier(&name, node)
+    }
+
+    pub(super) fn resolve_identifier(
+        &mut self,
+        name: &str,
+        at: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let at_offset = offset(at);
+        for scope in self.scopes.iter().rev() {
+            if let Some(local) = scope.vars.get(name).copied() {
+                let ty = self.program.locals[local].ty;
+                let kind = match self.program.locals[local].storage {
+                    LocalStorage::Global(global) => ExprKind::Global(global),
+                    LocalStorage::Stack => ExprKind::Local(local),
+                };
+                return Ok(self.add_expr(kind, ty, at_offset));
+            }
+            if let Some(value) = scope.constants.get(name).copied() {
+                let ty = self.int_ty();
+                return Ok(self.add_expr(ExprKind::Int(value), ty, at_offset));
+            }
+        }
+        if let Some(symbol) = self.symbols.get(name).copied() {
+            return Ok(match symbol {
+                Symbol::Global(id) => {
+                    let ty = self.program.globals[id].ty;
+                    self.add_expr(ExprKind::Global(id), ty, at_offset)
+                }
+                Symbol::Function(id) => {
+                    let ty = self.program.functions[id].ty;
+                    self.add_expr(ExprKind::Function(id), ty, at_offset)
+                }
+            });
+        }
+        if let Some(ty) = self.system_functions.get(name).copied() {
+            let id = self.program.functions.len();
+            self.program.functions.push(crate::ir::Function {
+                name: name.to_string(),
+                ty,
+                parameters: Vec::new(),
+                body: None,
+                is_static: false,
+                offset: at_offset,
+            });
+            self.symbols.insert(name.to_string(), Symbol::Function(id));
+            return Ok(self.add_expr(ExprKind::Function(id), ty, at_offset));
+        }
+        if let Some(ty) = self.system_variables.get(name).copied() {
+            let id = self.program.globals.len();
+            self.program.globals.push(crate::ir::Global {
+                name: name.to_string(),
+                ty,
+                is_static: false,
+                defined: false,
+                init: None,
+                offset: at_offset,
+            });
+            self.symbols.insert(name.to_string(), Symbol::Global(id));
+            return Ok(self.add_expr(ExprKind::Global(id), ty, at_offset));
+        }
+        if name == "__func__" || name == "__FUNCTION__" {
+            let main = self
+                .current
+                .as_ref()
+                .map(|state| self.program.functions[state.function].name.clone())
+                .unwrap_or_default();
+            let bytes = main.into_bytes();
+            let len = bytes.len() + 1;
+            let char_ty = self.program.types.primitive(TypeKind::Char);
+            let ty = self.program.types.array_of(char_ty, Some(len));
+            return Ok(self.add_expr(ExprKind::String(bytes), ty, at_offset));
+        }
+        Err(self.error(at, format!("unknown identifier {name}")))
+    }
+
+    fn unary_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        if direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::SizeofKeyword)) {
+            return self.sizeof_expression(node, false);
+        }
+        if direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::AlignofKeyword)) {
+            return self.sizeof_expression(node, true);
+        }
+        let at = offset(node);
+        let operand_node =
+            single_child(node).ok_or_else(|| self.error(node, "invalid unary expression"))?;
+        let op_token = direct_tokens(node)
+            .find(|token| !is_trivia(token))
+            .ok_or_else(|| self.error(node, "missing unary operator"))?;
+        match op_token.kind() {
+            CppKind::Token(Tok::Star) => {
+                let operand = self.expression(&operand_node)?;
+                let pointer = self.rvalue(operand);
+                self.dereference(pointer, at)
+            }
+            CppKind::Token(Tok::Ampersand) => {
+                let operand = self.expression(&operand_node)?;
+                if !self.is_lvalue(operand) {
+                    return Err(self.error(&operand_node, "cannot take the address of an rvalue"));
+                }
+                let ty = self.ty_of(operand);
+                let result_ty = self.program.types.pointer_to(ty);
+                Ok(self.add_expr(ExprKind::AddressOf(operand), result_ty, at))
+            }
+            CppKind::Token(Tok::Plus | Tok::Minus | Tok::Tilde | Tok::LogicalNot) => {
+                let operand = self.expression(&operand_node)?;
+                let operand = self.rvalue(operand);
+                let operand_ty = self.ty_of(operand);
+                let (op, ty) =
+                    match op_token.kind() {
+                        CppKind::Token(Tok::Plus) => {
+                            let ty = if self.program.types.is_integer(operand_ty) {
+                                promote_integer(&self.program.types, operand_ty)
+                            } else if self.program.types.is_float(operand_ty) {
+                                operand_ty
+                            } else {
+                                return Err(self
+                                    .error(&operand_node, "unary + needs an arithmetic operand"));
+                            };
+                            (UnaryOp::Plus, ty)
+                        }
+                        CppKind::Token(Tok::Minus) => {
+                            let ty = if self.program.types.is_integer(operand_ty) {
+                                promote_integer(&self.program.types, operand_ty)
+                            } else if self.program.types.is_float(operand_ty) {
+                                operand_ty
+                            } else {
+                                return Err(self
+                                    .error(&operand_node, "unary - needs an arithmetic operand"));
+                            };
+                            (UnaryOp::Negate, ty)
+                        }
+                        CppKind::Token(Tok::Tilde) => {
+                            if !self.program.types.is_integer(operand_ty) {
+                                return Err(self.error(&operand_node, "~ needs an integer operand"));
+                            }
+                            (
+                                UnaryOp::BitNot,
+                                promote_integer(&self.program.types, operand_ty),
+                            )
+                        }
+                        _ => {
+                            if !(self.program.types.is_arithmetic(operand_ty)
+                                || self.program.types.is_pointer(operand_ty))
+                            {
+                                return Err(self.error(&operand_node, "! needs a scalar operand"));
+                            }
+                            (UnaryOp::LogicalNot, self.int_ty())
+                        }
+                    };
+                let operand = if op == UnaryOp::LogicalNot {
+                    operand
+                } else {
+                    self.cast(operand, ty, offset(&operand_node))
+                };
+                Ok(self.add_expr(ExprKind::Unary { op, operand }, ty, at))
+            }
+            CppKind::Token(Tok::PlusPlus | Tok::MinusMinus) => {
+                let target = self.expression(&operand_node)?;
+                let target_ty = self.ty_of(target);
+                if !self.is_lvalue(target)
+                    || !(self.program.types.is_arithmetic(target_ty)
+                        || self.program.types.is_pointer(target_ty))
+                {
+                    return Err(self.error(
+                        &operand_node,
+                        "increment/decrement needs a modifiable scalar lvalue",
+                    ));
+                }
+                let delta = if op_token.kind() == CppKind::Token(Tok::PlusPlus) {
+                    1
+                } else {
+                    -1
+                };
+                let prefix = op_token.text_range().start() < operand_node.text_range().start();
+                Ok(self.add_expr(
+                    ExprKind::IncDec {
+                        target,
+                        delta,
+                        prefix,
+                    },
+                    target_ty,
+                    at,
+                ))
+            }
+            _ => Err(self.error(
+                node,
+                format!("unsupported unary operator {}", op_token.text()),
+            )),
+        }
+    }
+
+    pub(super) fn dereference(&mut self, pointer: ExprId, at: usize) -> Result<ExprId, String> {
+        let pointer_ty = self.ty_of(pointer);
+        let TypeKind::Pointer(pointee) = self.program.types.kind(pointer_ty).clone() else {
+            return Err(self.frontend.error(at, "cannot dereference a non-pointer"));
+        };
+        if self.program.types.is_void(pointee) {
+            return Err(self.frontend.error(at, "cannot dereference void pointer"));
+        }
+        Ok(self.add_expr(ExprKind::Deref(pointer), pointee, at))
+    }
+
+    fn binary_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let mut parts = node.children();
+        let left_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "missing left operand"))?;
+        let right_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "missing right operand"))?;
+        let op_token = direct_tokens(node)
+            .find(|token| !is_trivia(token))
+            .ok_or_else(|| self.error(node, "missing binary operator"))?;
+        let op = op_token.kind();
+        let at = offset(node);
+
+        if op == CppKind::Token(Tok::Assign) {
+            let target = self.expression(&left_node)?;
+            if !self.is_lvalue(target) {
+                return Err(self.error(&left_node, "assignment needs an lvalue"));
+            }
+            let target_ty = self.ty_of(target);
+            if self.program.types.is_array(target_ty) || self.program.types.is_function(target_ty) {
+                return Err(self.error(&left_node, "array or function is not assignable"));
+            }
+            let value = self.expression(&right_node)?;
+            let value = self.rvalue(value);
+            let value = self.convert_assignment(value, target_ty, &right_node)?;
+            return Ok(self.add_expr(
+                ExprKind::Assign {
+                    op: None,
+                    op_ty: target_ty,
+                    target,
+                    value,
+                },
+                target_ty,
+                at,
+            ));
+        }
+        if let Some(assign_op) = compound_operator(op) {
+            let target = self.expression(&left_node)?;
+            if !self.is_lvalue(target) {
+                return Err(self.error(&left_node, "compound assignment needs an lvalue"));
+            }
+            let target_ty = self.ty_of(target);
+            let value = self.expression(&right_node)?;
+            let value = self.rvalue(value);
+            let (op_ty, value) =
+                self.compound_operands(target_ty, value, &right_node, assign_op)?;
+            return Ok(self.add_expr(
+                ExprKind::Assign {
+                    op: Some(assign_op),
+                    op_ty,
+                    target,
+                    value,
+                },
+                target_ty,
+                at,
+            ));
+        }
+        if op == CppKind::Token(Tok::Comma) {
+            let left = self.expression(&left_node)?;
+            let right = self.expression(&right_node)?;
+            let ty = self.ty_of(right);
+            return Ok(self.add_expr(ExprKind::Comma(vec![left, right]), ty, at));
+        }
+        let left = self.expression(&left_node)?;
+        let left = self.rvalue(left);
+        let right = self.expression(&right_node)?;
+        let right = self.rvalue(right);
+        let left_ty = self.ty_of(left);
+        let right_ty = self.ty_of(right);
+        let at_left = offset(&left_node);
+        let at_right = offset(&right_node);
+        let (kind, ty) = match op {
+            CppKind::Token(Tok::Plus | Tok::Minus) => {
+                let is_add = op == CppKind::Token(Tok::Plus);
+                if self.program.types.is_pointer(left_ty) && self.program.types.is_integer(right_ty)
+                {
+                    let ty = left_ty;
+                    (
+                        ExprKind::Binary {
+                            op: if is_add {
+                                BinaryOp::Add
+                            } else {
+                                BinaryOp::Subtract
+                            },
+                            left,
+                            right,
+                        },
+                        ty,
+                    )
+                } else if is_add
+                    && self.program.types.is_integer(left_ty)
+                    && self.program.types.is_pointer(right_ty)
+                {
+                    let ty = right_ty;
+                    (
+                        ExprKind::Binary {
+                            op: BinaryOp::Add,
+                            left,
+                            right,
+                        },
+                        ty,
+                    )
+                } else if !is_add
+                    && self.program.types.is_pointer(left_ty)
+                    && self.program.types.is_pointer(right_ty)
+                {
+                    let ty = self.program.types.long_long();
+                    (
+                        ExprKind::Binary {
+                            op: BinaryOp::Subtract,
+                            left,
+                            right,
+                        },
+                        ty,
+                    )
+                } else if self.program.types.is_arithmetic(left_ty)
+                    && self.program.types.is_arithmetic(right_ty)
+                {
+                    let common = usual_arithmetic(&self.program.types, left_ty, right_ty);
+                    let left = self.cast(left, common, at_left);
+                    let right = self.cast(right, common, at_right);
+                    (
+                        ExprKind::Binary {
+                            op: if is_add {
+                                BinaryOp::Add
+                            } else {
+                                BinaryOp::Subtract
+                            },
+                            left,
+                            right,
+                        },
+                        common,
+                    )
+                } else {
+                    return Err(self.error(node, "invalid operands to + or -"));
+                }
+            }
+            CppKind::Token(Tok::Star | Tok::Slash) => {
+                let common = self.arithmetic_operands(left_ty, right_ty, node)?;
+                let left = self.cast(left, common, at_left);
+                let right = self.cast(right, common, at_right);
+                let kind = if op == CppKind::Token(Tok::Star) {
+                    BinaryOp::Multiply
+                } else {
+                    BinaryOp::Divide
+                };
+                (
+                    ExprKind::Binary {
+                        op: kind,
+                        left,
+                        right,
+                    },
+                    common,
+                )
+            }
+            CppKind::Token(Tok::Percent) => {
+                let common = self.arithmetic_operands(left_ty, right_ty, node)?;
+                if !self.program.types.is_integer(common) {
+                    return Err(self.error(node, "% needs integer operands"));
+                }
+                let left = self.cast(left, common, at_left);
+                let right = self.cast(right, common, at_right);
+                (
+                    ExprKind::Binary {
+                        op: BinaryOp::Remainder,
+                        left,
+                        right,
+                    },
+                    common,
+                )
+            }
+            CppKind::Token(Tok::LeftShift | Tok::RightShift) => {
+                if !self.program.types.is_integer(left_ty)
+                    || !self.program.types.is_integer(right_ty)
+                {
+                    return Err(self.error(node, "shift needs integer operands"));
+                }
+                let ty = promote_integer(&self.program.types, left_ty);
+                let left = self.cast(left, ty, at_left);
+                let right_ty2 = promote_integer(&self.program.types, right_ty);
+                let right = self.cast(right, right_ty2, at_right);
+                let kind = if op == CppKind::Token(Tok::LeftShift) {
+                    BinaryOp::ShiftLeft
+                } else {
+                    BinaryOp::ShiftRight
+                };
+                (
+                    ExprKind::Binary {
+                        op: kind,
+                        left,
+                        right,
+                    },
+                    ty,
+                )
+            }
+            CppKind::Token(Tok::Ampersand | Tok::Pipe | Tok::Caret) => {
+                if !self.program.types.is_integer(left_ty)
+                    || !self.program.types.is_integer(right_ty)
+                {
+                    return Err(self.error(node, "bitwise operator needs integer operands"));
+                }
+                let common = usual_arithmetic(&self.program.types, left_ty, right_ty);
+                let left = self.cast(left, common, at_left);
+                let right = self.cast(right, common, at_right);
+                let kind = match op {
+                    CppKind::Token(Tok::Ampersand) => BinaryOp::BitAnd,
+                    CppKind::Token(Tok::Pipe) => BinaryOp::BitOr,
+                    _ => BinaryOp::BitXor,
+                };
+                (
+                    ExprKind::Binary {
+                        op: kind,
+                        left,
+                        right,
+                    },
+                    common,
+                )
+            }
+            CppKind::Token(Tok::LogicalAnd | Tok::LogicalOr) => {
+                let scalar =
+                    |ty| self.program.types.is_arithmetic(ty) || self.program.types.is_pointer(ty);
+                if !scalar(left_ty) || !scalar(right_ty) {
+                    return Err(self.error(node, "logical operator needs scalar operands"));
+                }
+                let kind = if op == CppKind::Token(Tok::LogicalAnd) {
+                    BinaryOp::LogicalAnd
+                } else {
+                    BinaryOp::LogicalOr
+                };
+                (
+                    ExprKind::Binary {
+                        op: kind,
+                        left,
+                        right,
+                    },
+                    self.int_ty(),
+                )
+            }
+            CppKind::Token(
+                Tok::Less
+                | Tok::LessEqual
+                | Tok::Greater
+                | Tok::GreaterEqual
+                | Tok::Equal
+                | Tok::NotEqual,
+            ) => {
+                let (left, right) = if self.program.types.is_pointer(left_ty)
+                    || self.program.types.is_pointer(right_ty)
+                {
+                    if self.program.types.is_pointer(left_ty)
+                        && self.program.types.is_pointer(right_ty)
+                    {
+                        (left, right)
+                    } else if self.program.types.is_pointer(left_ty)
+                        && self.program.types.is_integer(right_ty)
+                    {
+                        let target = left_ty;
+                        let right = self.cast(right, target, at_right);
+                        (left, right)
+                    } else if self.program.types.is_pointer(right_ty)
+                        && self.program.types.is_integer(left_ty)
+                    {
+                        let target = right_ty;
+                        let left = self.cast(left, target, at_left);
+                        (left, right)
+                    } else {
+                        return Err(self.error(node, "invalid comparison operands"));
+                    }
+                } else if self.program.types.is_arithmetic(left_ty)
+                    && self.program.types.is_arithmetic(right_ty)
+                {
+                    let common = usual_arithmetic(&self.program.types, left_ty, right_ty);
+                    let left = self.cast(left, common, at_left);
+                    let right = self.cast(right, common, at_right);
+                    (left, right)
+                } else {
+                    return Err(self.error(node, "invalid comparison operands"));
+                };
+                let kind = match op {
+                    CppKind::Token(Tok::Less) => BinaryOp::Less,
+                    CppKind::Token(Tok::LessEqual) => BinaryOp::LessEqual,
+                    CppKind::Token(Tok::Greater) => BinaryOp::Greater,
+                    CppKind::Token(Tok::GreaterEqual) => BinaryOp::GreaterEqual,
+                    CppKind::Token(Tok::Equal) => BinaryOp::Equal,
+                    _ => BinaryOp::NotEqual,
+                };
+                (
+                    ExprKind::Binary {
+                        op: kind,
+                        left,
+                        right,
+                    },
+                    self.int_ty(),
+                )
+            }
+            _ => {
+                return Err(self.error(
+                    node,
+                    format!("unsupported binary operator {}", op_token.text()),
+                ));
+            }
+        };
+        Ok(self.add_expr(kind, ty, at))
+    }
+
+    fn arithmetic_operands(
+        &self,
+        left: TypeId,
+        right: TypeId,
+        node: &CppSyntaxNode,
+    ) -> Result<TypeId, String> {
+        if !self.program.types.is_arithmetic(left) || !self.program.types.is_arithmetic(right) {
+            return Err(self.error(node, "arithmetic operator needs numeric operands"));
+        }
+        Ok(usual_arithmetic(&self.program.types, left, right))
+    }
+
+    fn compound_operands(
+        &mut self,
+        target: TypeId,
+        right: ExprId,
+        right_node: &CppSyntaxNode,
+        op: BinaryOp,
+    ) -> Result<(TypeId, ExprId), String> {
+        let at = offset(right_node);
+        let right_ty = self.ty_of(right);
+        match op {
+            BinaryOp::Add | BinaryOp::Subtract if self.program.types.is_pointer(target) => {
+                if !self.program.types.is_integer(right_ty) {
+                    return Err(
+                        self.error(right_node, "pointer arithmetic needs an integer operand")
+                    );
+                }
+                Ok((target, right))
+            }
+            BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
+                if !self.program.types.is_integer(target)
+                    || !self.program.types.is_integer(right_ty)
+                {
+                    return Err(self.error(right_node, "shift needs integer operands"));
+                }
+                let ty = promote_integer(&self.program.types, target);
+                let right_promoted = promote_integer(&self.program.types, right_ty);
+                let right = self.cast(right, right_promoted, at);
+                Ok((ty, right))
+            }
+            _ => {
+                if !self.program.types.is_arithmetic(target)
+                    || !self.program.types.is_arithmetic(right_ty)
+                {
+                    return Err(self.error(right_node, "invalid compound assignment operands"));
+                }
+                if matches!(
+                    op,
+                    BinaryOp::Remainder | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
+                ) && (!self.program.types.is_integer(target)
+                    || !self.program.types.is_integer(right_ty))
+                {
+                    return Err(self.error(right_node, "integer operands required"));
+                }
+                let common = usual_arithmetic(&self.program.types, target, right_ty);
+                let right = self.cast(right, common, at);
+                Ok((common, right))
+            }
+        }
+    }
+
+    fn ternary_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let mut parts = node.children();
+        let condition_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "missing ternary condition"))?;
+        let then_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "missing ternary branch"))?;
+        let else_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "missing ternary branch"))?;
+        let condition = self.condition_expression(&condition_node)?;
+        let then_expr = self.expression(&then_node)?;
+        let then_expr = self.rvalue(then_expr);
+        let else_expr = self.expression(&else_node)?;
+        let else_expr = self.rvalue(else_expr);
+        let then_ty = self.ty_of(then_expr);
+        let else_ty = self.ty_of(else_expr);
+        let void_ty = self.void_ty();
+        let ty = if then_ty == void_ty && else_ty == void_ty {
+            void_ty
+        } else if self.program.types.is_arithmetic(then_ty)
+            && self.program.types.is_arithmetic(else_ty)
+        {
+            usual_arithmetic(&self.program.types, then_ty, else_ty)
+        } else if self.program.types.is_pointer(then_ty) {
+            then_ty
+        } else if self.program.types.is_pointer(else_ty) {
+            else_ty
+        } else if then_ty == else_ty {
+            then_ty
+        } else {
+            return Err(self.error(node, "ternary branches have incompatible types"));
+        };
+        let then_expr = if self.program.types.is_void(ty) {
+            then_expr
+        } else {
+            self.convert_assignment(then_expr, ty, &then_node)?
+        };
+        let else_expr = if self.program.types.is_void(ty) {
+            else_expr
+        } else {
+            self.convert_assignment(else_expr, ty, &else_node)?
+        };
+        Ok(self.add_expr(
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            },
+            ty,
+            offset(node),
+        ))
+    }
+
+    fn cast_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let type_id = child(node, K::TypeId).ok_or_else(|| self.error(node, "cast has no type"))?;
+        let target = self.abstract_type(&type_id)?;
+        let operand_node = node
+            .children()
+            .find(|child| !is_kind(child, K::TypeId))
+            .ok_or_else(|| self.error(node, "cast has no operand"))?;
+        let operand = self.expression(&operand_node)?;
+        let operand = self.rvalue(operand);
+        let operand_ty = self.ty_of(operand);
+        let valid = self.program.types.is_void(target)
+            || (self.program.types.is_arithmetic(target)
+                && self.program.types.is_arithmetic(operand_ty))
+            || (self.program.types.is_integer(target) && self.program.types.is_pointer(operand_ty))
+            || (self.program.types.is_pointer(target)
+                && (self.program.types.is_pointer(operand_ty)
+                    || self.program.types.is_integer(operand_ty)))
+            || (self.program.types.is_record(target) && operand_ty == target)
+            || (matches!(self.program.types.kind(target), TypeKind::Bool)
+                && (self.program.types.is_arithmetic(operand_ty)
+                    || self.program.types.is_pointer(operand_ty)));
+        if !valid {
+            return Err(self.error(
+                node,
+                format!(
+                    "cannot cast {} to {}",
+                    self.program.types.type_name(operand_ty),
+                    self.program.types.type_name(target)
+                ),
+            ));
+        }
+        Ok(self.cast(operand, target, offset(node)))
+    }
+
+    fn sizeof_expression(&mut self, node: &CppSyntaxNode, alignof: bool) -> Result<ExprId, String> {
+        let is_sizeof =
+            direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::SizeofKeyword));
+        let alignof = alignof || !is_sizeof;
+        let ty = if let Some(type_id) = child(node, K::TypeId) {
+            self.sizeof_type_or_expression(&type_id)?
+        } else {
+            let operand = node
+                .children()
+                .find(|child| !is_kind(child, K::TypeId))
+                .ok_or_else(|| self.error(node, "sizeof/alignof has no operand"))?;
+            if is_kind(&operand, K::TypeId) {
+                self.sizeof_type_or_expression(&operand)?
+            } else if is_kind(&operand, K::ParenExpr) {
+                if let Some(type_id) = child(&operand, K::TypeId) {
+                    self.sizeof_type_or_expression(&type_id)?
+                } else {
+                    let inner = single_child(&operand)
+                        .ok_or_else(|| self.error(node, "invalid sizeof operand"))?;
+                    if is_kind(&inner, K::TypeId) {
+                        self.sizeof_type_or_expression(&inner)?
+                    } else {
+                        let expr = self.expression(&inner)?;
+                        self.ty_of(expr)
+                    }
+                }
+            } else {
+                let expr = self.expression(&operand)?;
+                self.ty_of(expr)
+            }
+        };
+        if self.program.types.is_function(ty) {
+            return Err(self.error(node, "sizeof/alignof cannot be applied to a function type"));
+        }
+        let value = if alignof {
+            self.program.types.align_of(ty) as i128
+        } else {
+            self.program
+                .types
+                .size_of(ty)
+                .ok_or_else(|| self.error(node, "sizeof applied to an incomplete type"))?
+                as i128
+        };
+        let result_ty = self.program.types.ulong_long();
+        Ok(self.add_expr(ExprKind::Int(value), result_ty, offset(node)))
+    }
+
+    fn sizeof_type_or_expression(&mut self, type_id: &CppSyntaxNode) -> Result<TypeId, String> {
+        let mut named = None;
+        let mut only_qualifiers = true;
+        if child(type_id, K::Declarator).is_none()
+            && let Some(specs) = child(type_id, K::DeclSpecifierSeq)
+        {
+            for element in specs.children_with_tokens() {
+                if let Some(token) = element.as_token() {
+                    if !is_trivia(token) {
+                        only_qualifiers = false;
+                        break;
+                    }
+                } else if let Some(node) = element.as_node() {
+                    match node.kind() {
+                        CppKind::Syntax(K::NamedType) => named = node_identifier(&node),
+                        CppKind::Syntax(
+                            K::ConstQual | K::VolatileQual | K::RestrictQual | K::AttributeList,
+                        ) => {}
+                        _ => {
+                            only_qualifiers = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if only_qualifiers
+            && let Some(name) = named
+            && let Ok(expression) = self.resolve_identifier(&name, type_id)
+        {
+            return Ok(self.ty_of(expression));
+        }
+        self.abstract_type(type_id)
+    }
+
+    fn call_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let mut parts = node.children();
+        let callee_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "call has no target"))?;
+        let arguments: Vec<_> = parts.collect();
+        if let Some(name) = builtin_callee_name(&callee_node) {
+            return self.builtin_call(&name, &arguments, node);
+        }
+        let callee = self.expression(&callee_node)?;
+        let callee = self.rvalue(callee);
+        let callee_ty = self.ty_of(callee);
+        let TypeKind::Pointer(pointee) = self.program.types.kind(callee_ty).clone() else {
+            return Err(self.error(
+                &callee_node,
+                "called object is not a function or function pointer",
+            ));
+        };
+        let TypeKind::Function(function_type) = self.program.types.kind(pointee).clone() else {
+            return Err(self.error(
+                &callee_node,
+                "called object is not a function or function pointer",
+            ));
+        };
+        let fixed = function_type.parameters.len();
+        if arguments.len() < fixed || (!function_type.variadic && arguments.len() != fixed) {
+            return Err(self.error(
+                node,
+                format!(
+                    "wrong number of arguments: expected {}{fixed}, got {}",
+                    if function_type.variadic {
+                        "at least "
+                    } else {
+                        ""
+                    },
+                    arguments.len()
+                ),
+            ));
+        }
+        let mut lowered = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            let value = self.expression(argument)?;
+            let value = self.rvalue(value);
+            if let Some(expected) = function_type.parameters.get(index) {
+                lowered.push(self.convert_assignment(value, *expected, argument)?);
+            } else {
+                let value_ty = self.ty_of(value);
+                let value = if matches!(self.program.types.kind(value_ty), TypeKind::Float) {
+                    let double = self.program.types.double();
+                    self.cast(value, double, offset(argument))
+                } else if self.program.types.is_integer(value_ty)
+                    && promote_integer(&self.program.types, value_ty) != value_ty
+                {
+                    let promoted = promote_integer(&self.program.types, value_ty);
+                    self.cast(value, promoted, offset(argument))
+                } else {
+                    value
+                };
+                let value_ty = self.ty_of(value);
+                if self.program.types.is_aggregate(value_ty) || self.program.types.is_void(value_ty)
+                {
+                    return Err(self.error(argument, "unsupported variadic argument type"));
+                }
+                lowered.push(value);
+            }
+        }
+        Ok(self.add_expr(
+            ExprKind::Call {
+                callee,
+                arguments: lowered,
+            },
+            function_type.result,
+            offset(node),
+        ))
+    }
+
+    fn builtin_call(
+        &mut self,
+        name: &str,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let at = offset(node);
+        match name {
+            "__builtin_nanf" | "__builtin_inff" | "__builtin_huge_valf" => {
+                let value = if name == "__builtin_nanf" {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                let ty = self.program.types.primitive(TypeKind::Float);
+                return Ok(self.add_expr(ExprKind::Float(value), ty, at));
+            }
+            "__builtin_nan"
+            | "__builtin_nanl"
+            | "__builtin_inf"
+            | "__builtin_infl"
+            | "__builtin_huge_val"
+            | "__builtin_huge_vall" => {
+                let value = if name.contains("nan") {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                let ty = self.program.types.double();
+                return Ok(self.add_expr(ExprKind::Float(value), ty, at));
+            }
+            "__builtin_expect" => {
+                if arguments.len() != 2 {
+                    return Err(self.error(node, "__builtin_expect expects two arguments"));
+                }
+                return self.expression(&arguments[0]);
+            }
+            "__builtin_fpclassify" => {
+                if arguments.len() != 6 {
+                    return Err(self.error(node, "__builtin_fpclassify expects six arguments"));
+                }
+                let int_ty = self.int_ty();
+                let mut values = Vec::new();
+                for argument in &arguments[..4] {
+                    let value = self.expression(argument)?;
+                    let value = self.rvalue(value);
+                    values.push(self.convert_assignment(value, int_ty, argument)?);
+                }
+                let zero_arg = {
+                    let value = self.expression(&arguments[4])?;
+                    let value = self.rvalue(value);
+                    self.convert_assignment(value, int_ty, &arguments[4])?
+                };
+                let value = self.expression(&arguments[5])?;
+                let value = self.rvalue(value);
+                let ty = self.ty_of(value);
+                if !self.program.types.is_float(ty) {
+                    return Err(self.error(
+                        &arguments[5],
+                        "__builtin_fpclassify expects a floating argument",
+                    ));
+                }
+                let inf = self.add_expr(ExprKind::Float(f64::INFINITY), ty, at);
+                let neg_inf = self.add_expr(ExprKind::Float(f64::NEG_INFINITY), ty, at);
+                let zero = self.add_expr(ExprKind::Float(0.0), ty, at);
+                let make_binary = |lowerer: &mut Self, op, left, right| {
+                    lowerer.add_expr(ExprKind::Binary { op, left, right }, int_ty, at)
+                };
+                let isnan = make_binary(self, BinaryOp::NotEqual, value, value);
+                let pos_inf = make_binary(self, BinaryOp::Equal, value, inf);
+                let neg_inf_eq = make_binary(self, BinaryOp::Equal, value, neg_inf);
+                let is_inf = make_binary(self, BinaryOp::LogicalOr, pos_inf, neg_inf_eq);
+                let is_zero = make_binary(self, BinaryOp::Equal, value, zero);
+                let make_conditional = |lowerer: &mut Self, condition, then_expr, else_expr| {
+                    lowerer.add_expr(
+                        ExprKind::Conditional {
+                            condition,
+                            then_expr,
+                            else_expr,
+                        },
+                        int_ty,
+                        at,
+                    )
+                };
+                let normal = values.remove(2);
+                let finite = make_conditional(self, is_zero, zero_arg, normal);
+                let huge = make_conditional(self, is_inf, values[1], finite);
+                return Ok(make_conditional(self, isnan, values[0], huge));
+            }
+            _ => {}
+        }
+        Err(self.error(node, format!("unsupported compiler builtin {name}")))
+    }
+
+    fn index_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        if direct_tokens(node)
+            .any(|token| matches!(token.kind(), CppKind::Token(Tok::Dot | Tok::Arrow)))
+        {
+            return self.index_member_expression(node);
+        }
+        let mut parts = node.children();
+        let base_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "subscript has no base"))?;
+        let index_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "subscript has no index"))?;
+        let base = self.expression(&base_node)?;
+        let base = self.rvalue(base);
+        let index = self.expression(&index_node)?;
+        let index = self.rvalue(index);
+        let base_ty = self.ty_of(base);
+        let index_ty = self.ty_of(index);
+        if !self.program.types.is_integer(index_ty) {
+            return Err(self.error(&index_node, "subscript index must be an integer"));
+        }
+        let (pointer, index) = if self.program.types.is_pointer(base_ty) {
+            (base, index)
+        } else if self.program.types.is_pointer(index_ty) {
+            (index, base)
+        } else {
+            return Err(self.error(node, "subscripted value is not a pointer or array"));
+        };
+        let pointer_ty = self.ty_of(pointer);
+        let Some(pointee) = self.program.types.pointee(pointer_ty) else {
+            return Err(self.error(node, "subscripted value is not a pointer or array"));
+        };
+        if self.program.types.is_void(pointee) {
+            return Err(self.error(node, "cannot subscript void pointer"));
+        }
+        Ok(self.add_expr(
+            ExprKind::Index {
+                base: pointer,
+                index,
+            },
+            pointee,
+            offset(node),
+        ))
+    }
+
+    fn index_member_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let arrow = direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::Arrow));
+        let mut parts = node.children();
+        let base_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "member access has no base"))?;
+        let field_token = direct_tokens(node)
+            .find(|token| token.kind() == CppKind::Token(Tok::Identifier))
+            .ok_or_else(|| self.error(node, "member access has no field name"))?;
+        let base = if arrow {
+            let base = self.expression(&base_node)?;
+            let base = self.rvalue(base);
+            self.dereference(base, offset(node))?
+        } else {
+            self.expression(&base_node)?
+        };
+        self.field_access(base, field_token.text(), node)
+    }
+
+    fn member_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let arrow = is_kind(node, K::ArrowExpr)
+            || direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::Arrow));
+        let mut parts = node.children();
+        let base_node = parts
+            .next()
+            .ok_or_else(|| self.error(node, "member access has no base"))?;
+        let field_name = parts
+            .next()
+            .and_then(|name| super::identifier(&name).or_else(|| node_identifier(&name)))
+            .or_else(|| {
+                direct_tokens(node)
+                    .find(|token| token.kind() == CppKind::Token(Tok::Identifier))
+                    .map(|token| token.text().to_string())
+            })
+            .ok_or_else(|| self.error(node, "member access has no field name"))?;
+        let base = if arrow {
+            let base = self.expression(&base_node)?;
+            let base = self.rvalue(base);
+            self.dereference(base, offset(node))?
+        } else {
+            self.expression(&base_node)?
+        };
+        self.field_access(base, &field_name, node)
+    }
+
+    fn field_access(
+        &mut self,
+        base: ExprId,
+        field_name: &str,
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let base_ty = self.ty_of(base);
+        if !self.program.types.is_record(base_ty) {
+            return Err(self.error(
+                node,
+                format!(
+                    "member access on non-record type {}",
+                    self.program.types.type_name(base_ty)
+                ),
+            ));
+        }
+        let field = self
+            .program
+            .types
+            .field(base_ty, field_name)
+            .ok_or_else(|| self.error(node, format!("record has no member {field_name}")))?;
+        Ok(self.add_expr(
+            ExprKind::Member {
+                base,
+                offset: field.offset,
+            },
+            field.ty,
+            offset(node),
+        ))
+    }
+
+    pub(super) fn convert_assignment(
+        &mut self,
+        expression: ExprId,
+        target: TypeId,
+        at: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let source_ty = self.ty_of(expression);
+        if source_ty == target {
+            return Ok(expression);
+        }
+        if self.program.types.is_arithmetic(source_ty) && self.program.types.is_arithmetic(target) {
+            return Ok(self.cast(expression, target, offset(at)));
+        }
+        if self.program.types.is_pointer(target)
+            && (self.program.types.is_pointer(source_ty)
+                || self.program.types.is_integer(source_ty))
+        {
+            return Ok(self.cast(expression, target, offset(at)));
+        }
+        if self.program.types.is_record(target) && source_ty == target {
+            return Ok(expression);
+        }
+        Err(self.frontend.error(
+            offset(at),
+            format!(
+                "incompatible types: expected {}, found {}",
+                self.program.types.type_name(target),
+                self.program.types.type_name(source_ty)
+            ),
+        ))
+    }
+
+    fn is_lvalue(&self, expression: ExprId) -> bool {
+        matches!(
+            self.program.expr(expression).kind,
+            ExprKind::Local(_)
+                | ExprKind::Global(_)
+                | ExprKind::Function(_)
+                | ExprKind::String(_)
+                | ExprKind::Deref(_)
+                | ExprKind::Member { .. }
+                | ExprKind::Index { .. }
+        )
+    }
+}

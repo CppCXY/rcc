@@ -1,0 +1,590 @@
+use cpp_parser::{CppKind, CppSyntaxNode, CppTokenKind as T};
+
+use super::{
+    ConstValue, all_tokens, identifier, is_calling_convention, is_kind, is_trivia, single_child,
+};
+use crate::ir::BinaryOp;
+use crate::ir::types::{TypeId, TypeKind, TypeTable};
+
+pub(super) fn node_identifier(node: &CppSyntaxNode) -> Option<String> {
+    if let Some(name) =
+        super::child(node, cpp_parser::CppSyntaxKind::NameExpr).and_then(|node| identifier(&node))
+    {
+        return Some(name);
+    }
+    let identifiers: Vec<_> = super::direct_tokens(node)
+        .filter(|token| !is_trivia(token) && token.kind() == CppKind::Token(T::Identifier))
+        .filter(|token| !is_calling_convention(token.text()))
+        .map(|token| token.text().to_string())
+        .collect();
+    (identifiers.len() == 1).then(|| identifiers[0].clone())
+}
+
+pub(super) fn builtin_callee_name(node: &CppSyntaxNode) -> Option<String> {
+    match node.kind() {
+        CppKind::Syntax(cpp_parser::CppSyntaxKind::IdentifierExpr) => {
+            identifier(node).filter(|name| name.starts_with("__builtin_"))
+        }
+        CppKind::Syntax(cpp_parser::CppSyntaxKind::ParenExpr) => {
+            let inner = single_child(node)?;
+            builtin_callee_name(&inner)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn adjust_parameter_type(types: &mut TypeTable, ty: TypeId) -> TypeId {
+    match types.kind(ty).clone() {
+        TypeKind::Array(element, _) => types.pointer_to(element),
+        TypeKind::Function(_) => types.pointer_to(ty),
+        _ => ty,
+    }
+}
+
+pub(super) fn types_compatible(types: &TypeTable, left: TypeId, right: TypeId) -> bool {
+    if left == right {
+        return true;
+    }
+    match (types.kind(left), types.kind(right)) {
+        (TypeKind::Array(a, None), TypeKind::Array(b, Some(_)))
+        | (TypeKind::Array(a, Some(_)), TypeKind::Array(b, None)) => a == b,
+        _ => false,
+    }
+}
+
+pub(super) fn type_completes(types: &TypeTable, old: TypeId, new: TypeId) -> bool {
+    match (types.kind(old), types.kind(new)) {
+        (TypeKind::Array(a, None), TypeKind::Array(b, Some(_))) => a == b,
+        _ => old == new,
+    }
+}
+
+pub(super) fn compound_operator(token: CppKind) -> Option<BinaryOp> {
+    Some(match token {
+        CppKind::Token(T::PlusAssign) => BinaryOp::Add,
+        CppKind::Token(T::MinusAssign) => BinaryOp::Subtract,
+        CppKind::Token(T::StarAssign) => BinaryOp::Multiply,
+        CppKind::Token(T::SlashAssign) => BinaryOp::Divide,
+        CppKind::Token(T::PercentAssign) => BinaryOp::Remainder,
+        CppKind::Token(T::LeftShiftAssign) => BinaryOp::ShiftLeft,
+        CppKind::Token(T::RightShiftAssign) => BinaryOp::ShiftRight,
+        CppKind::Token(T::AmpersandAssign) => BinaryOp::BitAnd,
+        CppKind::Token(T::PipeAssign) => BinaryOp::BitOr,
+        CppKind::Token(T::CaretAssign) => BinaryOp::BitXor,
+        _ => return None,
+    })
+}
+
+fn primitive(ty: TypeKind) -> TypeKind {
+    ty
+}
+
+pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<TypeId> {
+    let count = |word: &str| {
+        words
+            .iter()
+            .filter(|candidate| candidate.as_str() == word)
+            .count()
+    };
+    let has = |word: &str| count(word) > 0;
+    if words.iter().any(|word| word == "__int128") {
+        return None;
+    }
+    let kind = if has("void") {
+        if words.len() != 1 {
+            return None;
+        }
+        primitive(TypeKind::Void)
+    } else if has("_Bool") {
+        if words.len() != 1 {
+            return None;
+        }
+        primitive(TypeKind::Bool)
+    } else if has("double") || has("float") {
+        let has_other = has("char")
+            || has("short")
+            || has("int")
+            || has("signed")
+            || has("unsigned")
+            || count("__int64") + count("__int32") + count("__int16") + count("__int8") > 0;
+        if has_other {
+            return None;
+        }
+        if has("double") {
+            primitive(TypeKind::Double)
+        } else {
+            primitive(TypeKind::Float)
+        }
+    } else {
+        let unsigned = has("unsigned");
+        if unsigned && has("signed") {
+            return None;
+        }
+        let signed = has("signed");
+        let char = has("char");
+        let short = has("short");
+        let long = count("long");
+        let int = has("int");
+        let int64 = count("__int64");
+        let int32 = count("__int32");
+        let int16 = count("__int16");
+        let int8 = count("__int8");
+        if int64 + int32 + int16 + int8 > 1 {
+            return None;
+        }
+        if char {
+            if short || long > 0 || int || int64 + int32 + int16 + int8 > 0 {
+                return None;
+            }
+            if unsigned {
+                primitive(TypeKind::UChar)
+            } else if signed {
+                primitive(TypeKind::SChar)
+            } else {
+                primitive(TypeKind::Char)
+            }
+        } else if int64 + int32 + int16 + int8 > 0 {
+            if short || long > 0 || int {
+                return None;
+            }
+            match (int64 > 0, int32 > 0, int16 > 0, int8 > 0, unsigned) {
+                (true, _, _, _, false) => primitive(TypeKind::LongLong),
+                (true, _, _, _, true) => primitive(TypeKind::ULongLong),
+                (_, true, _, _, false) => primitive(TypeKind::Long),
+                (_, true, _, _, true) => primitive(TypeKind::ULong),
+                (_, _, true, _, false) => primitive(TypeKind::Short),
+                (_, _, true, _, true) => primitive(TypeKind::UShort),
+                (_, _, _, true, false) => primitive(TypeKind::SChar),
+                (_, _, _, true, true) => primitive(TypeKind::UChar),
+                _ => return None,
+            }
+        } else {
+            if !(short || long > 0 || int || signed || unsigned) {
+                return None;
+            }
+            if long >= 2 {
+                if unsigned {
+                    primitive(TypeKind::ULongLong)
+                } else {
+                    primitive(TypeKind::LongLong)
+                }
+            } else if long == 1 {
+                if unsigned {
+                    primitive(TypeKind::ULong)
+                } else {
+                    primitive(TypeKind::Long)
+                }
+            } else if short {
+                if unsigned {
+                    primitive(TypeKind::UShort)
+                } else {
+                    primitive(TypeKind::Short)
+                }
+            } else if unsigned {
+                primitive(TypeKind::UInt)
+            } else {
+                primitive(TypeKind::Int)
+            }
+        }
+    };
+    Some(types.intern(kind))
+}
+
+pub(super) fn parse_int_literal(text: &str) -> Result<(i128, TypeKind), String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|character| *character != '\'')
+        .collect();
+    let bytes = cleaned.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
+        end -= 1;
+    }
+    let suffix = &cleaned[end..];
+    if suffix.chars().filter(|c| matches!(c, 'u' | 'U')).count() > 1
+        || suffix.chars().filter(|c| matches!(c, 'l' | 'L')).count() > 2
+    {
+        return Err(format!("invalid integer suffix in {text}"));
+    }
+    let has_unsigned = suffix.chars().any(|c| matches!(c, 'u' | 'U'));
+    let long_count = suffix.chars().filter(|c| matches!(c, 'l' | 'L')).count();
+    let digits = &cleaned[..end];
+    if digits.is_empty() {
+        return Err(format!("invalid integer literal {text}"));
+    }
+    let value = cpp_toolchain::condition::parse_integer(&cleaned)
+        .ok_or_else(|| format!("invalid integer literal {text}"))?;
+    if value < 0 || value > u64::MAX as i128 {
+        return Err(format!("integer literal out of range: {text}"));
+    }
+    let decimal = !(digits.starts_with("0x")
+        || digits.starts_with("0X")
+        || digits.starts_with("0b")
+        || digits.starts_with("0B")
+        || (digits.starts_with('0') && digits.len() > 1));
+    let kind = if long_count >= 2 {
+        if has_unsigned || (!decimal && value > i64::MAX as i128) {
+            TypeKind::ULongLong
+        } else {
+            TypeKind::LongLong
+        }
+    } else if long_count == 1 {
+        if has_unsigned {
+            if value <= u32::MAX as i128 {
+                TypeKind::ULong
+            } else {
+                TypeKind::ULongLong
+            }
+        } else if value <= i32::MAX as i128 {
+            TypeKind::Long
+        } else if !decimal && value <= u32::MAX as i128 {
+            TypeKind::ULong
+        } else if value <= i64::MAX as i128 {
+            TypeKind::LongLong
+        } else {
+            TypeKind::ULongLong
+        }
+    } else if has_unsigned {
+        if value <= u32::MAX as i128 {
+            TypeKind::UInt
+        } else {
+            TypeKind::ULongLong
+        }
+    } else if value <= i32::MAX as i128 {
+        TypeKind::Int
+    } else if !decimal && value <= u32::MAX as i128 {
+        TypeKind::UInt
+    } else if value <= i64::MAX as i128 {
+        TypeKind::LongLong
+    } else {
+        TypeKind::ULongLong
+    };
+    Ok((value, kind))
+}
+
+pub(super) fn parse_float_literal(text: &str) -> Result<(f64, TypeKind), String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|character| *character != '\'')
+        .collect();
+    let (body, kind) = match cleaned.chars().last() {
+        Some('f' | 'F') => (&cleaned[..cleaned.len() - 1], TypeKind::Float),
+        Some('l' | 'L') => (&cleaned[..cleaned.len() - 1], TypeKind::Double),
+        _ => (cleaned.as_str(), TypeKind::Double),
+    };
+    let value = if body.starts_with("0x") || body.starts_with("0X") {
+        parse_hex_float(body)?
+    } else {
+        let normalized = if body.starts_with('.') {
+            format!("0{body}")
+        } else {
+            body.to_string()
+        };
+        normalized
+            .parse::<f64>()
+            .map_err(|_| format!("invalid floating literal {text}"))?
+    };
+    Ok((value, kind))
+}
+
+fn parse_hex_float(text: &str) -> Result<f64, String> {
+    let body = &text[2..];
+    let mut parts = body.split(['p', 'P']);
+    let mantissa = parts
+        .next()
+        .ok_or_else(|| format!("invalid hex float {text}"))?;
+    let exponent = match parts.next() {
+        Some(exponent) => exponent
+            .parse::<i32>()
+            .map_err(|_| format!("invalid hex float exponent in {text}"))?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return Err(format!("invalid hex float {text}"));
+    }
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut value = 0.0f64;
+    for character in integer.chars() {
+        let digit = character
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex float {text}"))?;
+        value = value * 16.0 + f64::from(digit);
+    }
+    let mut scale = 1.0 / 16.0;
+    for character in fraction.chars() {
+        let digit = character
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex float {text}"))?;
+        value += f64::from(digit) * scale;
+        scale /= 16.0;
+    }
+    Ok(value * 2f64.powi(exponent))
+}
+
+pub(super) fn parse_char_literal(text: &str) -> Result<i128, String> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'\'') || bytes.last() != Some(&b'\'') || bytes.len() < 3 {
+        return Err("only ordinary character literals are supported".into());
+    }
+    let content = &text[1..text.len() - 1];
+    let quoted = format!("\"{content}\"");
+    let mut decoded = Vec::new();
+    decode_string(&quoted, &mut decoded)?;
+    if decoded.is_empty() || decoded.len() > 4 {
+        return Err("character literal has an unsupported length".into());
+    }
+    let mut value: i128 = 0;
+    for byte in decoded {
+        value = (value << 8) | i128::from(byte);
+    }
+    Ok(value)
+}
+
+pub(super) fn string_literal_bytes(node: &CppSyntaxNode) -> Option<Vec<u8>> {
+    if !is_kind(node, cpp_parser::CppSyntaxKind::LiteralExpr) {
+        return None;
+    }
+    let tokens: Vec<_> = all_tokens(node).filter(|token| !is_trivia(token)).collect();
+    if tokens.is_empty()
+        || !tokens
+            .iter()
+            .all(|token| token.kind() == CppKind::Token(T::StringLiteral))
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for token in tokens {
+        if decode_string(token.text(), &mut bytes).is_err() {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+pub(super) fn decode_string(text: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    let text = text.strip_prefix("u8").unwrap_or(text);
+    if text.starts_with('L') || text.starts_with('u') || text.starts_with('U') {
+        return Err("wide and Unicode string literals are not supported".into());
+    }
+    let bytes = text
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .ok_or_else(|| "only ordinary narrow string literals are supported".to_string())?
+        .as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        index += 1;
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let escape = *bytes
+            .get(index)
+            .ok_or_else(|| "unfinished string escape".to_string())?;
+        index += 1;
+        match escape {
+            b'\'' | b'"' | b'?' | b'\\' => out.push(escape),
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(11),
+            b'0'..=b'7' => {
+                let mut value = u32::from(escape - b'0');
+                for _ in 0..2 {
+                    match bytes.get(index) {
+                        Some(next @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(*next - b'0');
+                            index += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(u8::try_from(value).map_err(|_| "octal string escape is out of range")?);
+            }
+            b'x' => {
+                let start = index;
+                let mut value = 0u32;
+                while let Some(digit) = bytes
+                    .get(index)
+                    .and_then(|byte| (*byte as char).to_digit(16))
+                {
+                    value = value
+                        .checked_mul(16)
+                        .and_then(|value| value.checked_add(digit))
+                        .ok_or_else(|| "hexadecimal string escape is out of range".to_string())?;
+                    index += 1;
+                }
+                if index == start {
+                    return Err("hexadecimal string escape has no digits".into());
+                }
+                out.push(
+                    u8::try_from(value).map_err(|_| "hexadecimal string escape is out of range")?,
+                );
+            }
+            b'u' | b'U' => {
+                let digits = if escape == b'u' { 4 } else { 8 };
+                let value = read_hex_digits(bytes, &mut index, digits, "Unicode escape")?;
+                let character = char::from_u32(value)
+                    .ok_or_else(|| "Unicode escape is not a valid code point".to_string())?;
+                let mut encoded = [0u8; 4];
+                out.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+            }
+            _ => return Err(format!("unsupported string escape \\{}", escape as char)),
+        }
+    }
+    Ok(())
+}
+
+fn read_hex_digits(
+    bytes: &[u8],
+    index: &mut usize,
+    count: usize,
+    what: &str,
+) -> Result<u32, String> {
+    let mut value = 0u32;
+    for _ in 0..count {
+        let digit = bytes
+            .get(*index)
+            .and_then(|byte| (*byte as char).to_digit(16))
+            .ok_or_else(|| format!("{what} is too short"))?;
+        value = value * 16 + digit;
+        *index += 1;
+    }
+    Ok(value)
+}
+
+pub(super) fn normalize_int(value: i128, types: &TypeTable, ty: TypeId) -> i128 {
+    let width = types.integer_width(ty).unwrap_or(64).min(64);
+    if matches!(types.kind(ty), TypeKind::Bool) {
+        return i128::from(value != 0);
+    }
+    let modulus = 1i128 << width;
+    let raw = value.rem_euclid(modulus);
+    if types.is_integer(ty) && !types.is_unsigned(ty) && raw >= (1i128 << (width - 1)) {
+        raw - modulus
+    } else {
+        raw
+    }
+}
+
+pub(super) fn const_float(value: &ConstValue) -> f64 {
+    match value {
+        ConstValue::Float(value) => *value,
+        ConstValue::Int(value) => *value as f64,
+        ConstValue::Address(_) => 0.0,
+    }
+}
+
+pub(super) fn const_truth(value: &ConstValue) -> Result<bool, String> {
+    match value {
+        ConstValue::Int(value) => Ok(*value != 0),
+        ConstValue::Float(value) => Ok(*value != 0.0),
+        ConstValue::Address(_) => Ok(true),
+    }
+}
+
+pub(super) fn cast_const(
+    types: &TypeTable,
+    value: ConstValue,
+    target: TypeId,
+) -> Result<ConstValue, String> {
+    match types.kind(target) {
+        TypeKind::Bool => Ok(ConstValue::Int(i128::from(const_truth(&value)?))),
+        TypeKind::Float | TypeKind::Double => match value {
+            ConstValue::Int(value) => Ok(ConstValue::Float(value as f64)),
+            ConstValue::Float(value) => Ok(ConstValue::Float(value)),
+            ConstValue::Address(_) => {
+                Err("cannot cast an address constant to floating point".into())
+            }
+        },
+        _ if types.is_integer(target) => match value {
+            ConstValue::Int(value) => Ok(ConstValue::Int(normalize_int(value, types, target))),
+            ConstValue::Float(value) => {
+                Ok(ConstValue::Int(normalize_int(value as i128, types, target)))
+            }
+            ConstValue::Address(_) => Err("cannot cast an address constant to integer".into()),
+        },
+        TypeKind::Pointer(_) => match value {
+            ConstValue::Address(value) => Ok(ConstValue::Address(value)),
+            ConstValue::Int(value) => Ok(ConstValue::Int(value)),
+            ConstValue::Float(_) => Err("cannot cast a floating constant to pointer".into()),
+        },
+        TypeKind::Void => Err("void is not a constant value".into()),
+        _ => Err("unsupported constant cast".into()),
+    }
+}
+
+pub(super) fn promote_integer(types: &TypeTable, ty: TypeId) -> TypeId {
+    match types.kind(ty) {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::SChar
+        | TypeKind::UChar
+        | TypeKind::Short
+        | TypeKind::UShort => types.int(),
+        _ => ty,
+    }
+}
+
+fn rank(types: &TypeTable, ty: TypeId) -> u8 {
+    match types.kind(ty) {
+        TypeKind::Bool => 0,
+        TypeKind::Char | TypeKind::SChar | TypeKind::UChar => 1,
+        TypeKind::Short | TypeKind::UShort => 2,
+        TypeKind::Int | TypeKind::UInt => 3,
+        TypeKind::Long | TypeKind::ULong => 4,
+        TypeKind::LongLong | TypeKind::ULongLong => 5,
+        _ => 3,
+    }
+}
+
+fn width(types: &TypeTable, ty: TypeId) -> u32 {
+    types.integer_width(ty).unwrap_or(32)
+}
+
+pub(super) fn usual_arithmetic(types: &TypeTable, left: TypeId, right: TypeId) -> TypeId {
+    if matches!(types.kind(left), TypeKind::Double) || matches!(types.kind(right), TypeKind::Double)
+    {
+        return types.double();
+    }
+    if matches!(types.kind(left), TypeKind::Float) || matches!(types.kind(right), TypeKind::Float) {
+        return types.primitive(TypeKind::Float);
+    }
+    let left = promote_integer(types, left);
+    let right = promote_integer(types, right);
+    if left == right {
+        return left;
+    }
+    let l_rank = rank(types, left);
+    let r_rank = rank(types, right);
+    let l_unsigned = types.is_unsigned(left);
+    let r_unsigned = types.is_unsigned(right);
+    if l_unsigned == r_unsigned {
+        return if l_rank >= r_rank { left } else { right };
+    }
+    let (unsigned_ty, unsigned_rank, unsigned_width) = if l_unsigned {
+        (left, l_rank, width(types, left))
+    } else {
+        (right, r_rank, width(types, right))
+    };
+    let (signed_ty, signed_rank, signed_width) = if l_unsigned {
+        (right, r_rank, width(types, right))
+    } else {
+        (left, l_rank, width(types, left))
+    };
+    if unsigned_rank >= signed_rank {
+        unsigned_ty
+    } else if signed_width > unsigned_width {
+        signed_ty
+    } else {
+        match types.kind(signed_ty) {
+            TypeKind::LongLong => types.primitive(TypeKind::ULongLong),
+            TypeKind::Long => types.primitive(TypeKind::ULong),
+            _ => types.primitive(TypeKind::UInt),
+        }
+    }
+}

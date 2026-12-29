@@ -10,7 +10,7 @@ C 源码由 `rcc` 自己完成预处理、解析、类型检查、IR 降低和�
 ```
 src/
   frontend/      预处理与解析
-  lower/         语义检查、CST 降低、内部构造树 -> 展平
+  lower/         语义检查、CST 直接降低并写入 arena HIR
   ir/            持久 HIR 与类型 arena
   backend/       Backend trait 与 Cranelift 实现
   driver/        GCC/Clang 风格命令行、编译编排、链接
@@ -25,9 +25,10 @@ src/
   - 表达式在 `Program::exprs` 中，通过 `ExprId` 引用子表达式；
   - 语句在 `Program::stmts` 中，通过 `StmtId` 引用子语句与函数体。
   递归边不再使用 `Box` 指针，克隆、释放和遍历都是浅层的。
-- **lower**：lowering 内部使用临时构造树完成类型推导，随后立即展平进 arena HIR，
-  后端和驱动只接触 `ir::Program`。为避免极深表达式的临时递归遍历耗尽线程栈，
-  编译工作在预留 128 MiB 栈空间的 worker 线程中执行。
+- **lower**：lowering 直接把类型驻留为 `TypeId`、把表达式和语句追加到
+  `Program::exprs`/`Program::stmts`，子节点立即用 `ExprId`/`StmtId` 连接；不存在
+  内部递归构造树，也没有后续展平步骤。CST 的提升过程仍是递归遍历，因此编译工作
+  在预留 128 MiB 栈空间的 worker 线程中执行，以防极深源码耗尽默认线程栈。
 - **backend**：`backend::Backend` trait 只依赖 arena HIR 与源位置映射，返回目标文件
   字节。当前实现 `CraneliftBackend`（COFF、`.pdata`/`.xdata` unwind 信息）；
   驱动层不依赖 Cranelift 的具体 API，后续可以替换或增加 LLVM、自研机器码等后端。

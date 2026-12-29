@@ -220,12 +220,9 @@ fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program),
     if trace {
         eprintln!("rcc-trace: lower");
     }
-    let program = lower::lower_to_arena(&frontend)?;
+    let program = lower::lower(&frontend)?;
     if trace {
         eprintln!("rcc-trace: lowered {} expressions, {} statements", program.exprs.len(), program.stmts.len());
-    }
-    if trace {
-        eprintln!("rcc-trace: flatten done");
     }
     Ok((frontend, program))
 }

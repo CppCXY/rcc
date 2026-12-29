@@ -63,7 +63,7 @@ pub struct GlobalReloc {
     pub addend: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelocTarget {
     Global(GlobalId),
     Function(FunctionId),

@@ -5,10 +5,9 @@ mod ir;
 mod lower;
 
 fn main() -> std::process::ExitCode {
-    // Lowering still walks deeply nested source trees for diagnostics and
-    // macro-heavy headers. Keep the persistent HIR arena flat, and give the
-    // compiler worker a large reserve so pathological nesting cannot exhaust
-    // the default thread stack while that transient traversal runs.
+    // Parsing and lowering walk the syntax tree recursively even though the
+    // persistent HIR is flat. Give the compiler worker a large reserve so
+    // pathological source nesting cannot exhaust the default thread stack.
     match std::thread::Builder::new()
         .name("rcc-compile".to_string())
         .stack_size(128 * 1024 * 1024)
