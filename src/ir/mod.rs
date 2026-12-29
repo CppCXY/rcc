@@ -1,0 +1,251 @@
+//! Flat, arena-indexed High-level IR.
+//!
+//! Expressions, statements and types live in contiguous vectors on `Program`. Recursive
+//! edges are 32-bit IDs instead of `Box` pointers, which keeps allocation local, makes
+//! cloning and teardown shallow, and gives the code generator a cache-friendly layout for
+//! large translation units.
+
+pub mod types;
+
+use self::types::{TypeId, TypeTable};
+
+pub type LocalId = usize;
+pub type GlobalId = usize;
+pub type FunctionId = usize;
+pub type ExprId = u32;
+pub type StmtId = u32;
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub types: TypeTable,
+    pub globals: Vec<Global>,
+    pub functions: Vec<Function>,
+    pub locals: Vec<Local>,
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: String,
+    pub ty: TypeId,
+    pub storage: LocalStorage,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalStorage {
+    Stack,
+    Global(GlobalId),
+}
+
+#[derive(Clone, Debug)]
+pub struct Global {
+    pub name: String,
+    pub ty: TypeId,
+    pub is_static: bool,
+    /// `false` for an `extern` declaration that was never defined in this unit.
+    pub defined: bool,
+    pub init: Option<GlobalInit>,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalInit {
+    pub bytes: Vec<u8>,
+    pub relocations: Vec<GlobalReloc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalReloc {
+    pub offset: usize,
+    pub target: RelocTarget,
+    pub addend: i64,
+}
+
+#[derive(Clone, Debug)]
+pub enum RelocTarget {
+    Global(GlobalId),
+    Function(FunctionId),
+    String(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    /// Always a `TypeKind::Function` in the arena.
+    pub ty: TypeId,
+    pub parameters: Vec<LocalId>,
+    pub body: Option<StmtId>,
+    pub is_static: bool,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Initializer {
+    pub size: usize,
+    pub ops: Vec<InitOp>,
+}
+
+#[derive(Clone, Debug)]
+pub enum InitOp {
+    Store {
+        offset: usize,
+        ty: TypeId,
+        value: ExprId,
+    },
+    Copy {
+        offset: usize,
+        ty: TypeId,
+        value: ExprId,
+    },
+    Bytes {
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    #[allow(dead_code)]
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Block(Vec<StmtId>),
+    Decl(Vec<(LocalId, Option<Initializer>)>),
+    Expr(ExprId),
+    If {
+        condition: ExprId,
+        then_branch: StmtId,
+        else_branch: Option<StmtId>,
+    },
+    While {
+        condition: ExprId,
+        body: StmtId,
+    },
+    DoWhile {
+        body: StmtId,
+        condition: ExprId,
+    },
+    For {
+        init: Option<StmtId>,
+        condition: Option<ExprId>,
+        step: Option<ExprId>,
+        body: StmtId,
+    },
+    Switch {
+        value: ExprId,
+        cases: Vec<(i64, String)>,
+        default: Option<String>,
+        body: StmtId,
+    },
+    Label(String),
+    Goto(String),
+    Break,
+    Continue,
+    Return(Option<ExprId>),
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Plus,
+    Negate,
+    LogicalNot,
+    BitNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    ShiftLeft,
+    ShiftRight,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LogicalAnd,
+    LogicalOr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: TypeId,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i128),
+    Float(f64),
+    Local(LocalId),
+    Global(GlobalId),
+    Function(FunctionId),
+    String(Vec<u8>),
+    Decay(ExprId),
+    Deref(ExprId),
+    Member {
+        base: ExprId,
+        offset: usize,
+    },
+    AddressOf(ExprId),
+    Index {
+        base: ExprId,
+        index: ExprId,
+    },
+    Call {
+        callee: ExprId,
+        arguments: Vec<ExprId>,
+    },
+    Cast(ExprId),
+    Unary {
+        op: UnaryOp,
+        operand: ExprId,
+    },
+    Binary {
+        op: BinaryOp,
+        left: ExprId,
+        right: ExprId,
+    },
+    Assign {
+        op: Option<BinaryOp>,
+        op_ty: TypeId,
+        target: ExprId,
+        value: ExprId,
+    },
+    Conditional {
+        condition: ExprId,
+        then_expr: ExprId,
+        else_expr: ExprId,
+    },
+    Comma(Vec<ExprId>),
+    IncDec {
+        target: ExprId,
+        delta: i32,
+        prefix: bool,
+    },
+}
+
+impl Program {
+    pub fn expr(&self, id: ExprId) -> &Expr {
+        &self.exprs[id as usize]
+    }
+
+    pub fn stmt(&self, id: StmtId) -> &Stmt {
+        &self.stmts[id as usize]
+    }
+
+}

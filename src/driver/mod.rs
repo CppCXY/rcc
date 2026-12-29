@@ -1,0 +1,508 @@
+//! GCC/Clang-style command-line driver.
+
+mod link;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use crate::backend::{self, Backend, Options as BackendOptions};
+use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
+use crate::ir;
+use crate::lower;
+
+const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
+
+const USAGE: &str = "\
+usage: rcc [options] file...
+
+Modes:
+  -E                 preprocess only, write to stdout or -o
+  -S                 emit assembly listing
+  -c                 compile and assemble sources, do not link
+  -fsyntax-only      parse and type-check only
+  -o <file>          write output to <file>
+
+Preprocessor and language:
+  -I <dir>, -I<dir>            add an include directory
+  -isystem <dir>               add a system include directory
+  -D <name>[=<value>]          define a macro
+  -U <name>                    undefine a macro
+  -include <file>              force-include a header
+  -std=<std>                   select C17 (default), C11, C99, C89 or C23
+  -x c                         treat following inputs as C source
+  -L <dir>, -l<name>           linker search path / library
+  -Wl,<arg>                    pass an argument to the linker
+  -shared, -static             pass through to the linker
+  -O0/-O1/-O2/-O3/-Os/-Oz/-Og  optimization level
+  -g                            accepted (debug info is not emitted yet)
+  -Wall/-Wextra/-Werror/-w      diagnostic policy
+  -f<flag>                      accepted for GCC/Clang compatibility
+  -m64                          target x86-64 Windows MSVC
+  -h, --help, --version
+
+Environment:
+  RCC_CLANG may name the clang.exe used for headers and linking.";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Source,
+    Object,
+}
+
+struct Input {
+    path: PathBuf,
+    kind: InputKind,
+}
+
+struct Cli {
+    inputs: Vec<Input>,
+    output: Option<PathBuf>,
+    preprocess_only: bool,
+    compile_only: bool,
+    assemble_only: bool,
+    syntax_only: bool,
+    pp_options: ParseOptions,
+    backend_options: BackendOptions,
+    link_args: Vec<String>,
+    warnings_as_errors: bool,
+    suppress_warnings: bool,
+    help: bool,
+    version: bool,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            output: None,
+            preprocess_only: false,
+            compile_only: false,
+            assemble_only: false,
+            syntax_only: false,
+            pp_options: ParseOptions::default(),
+            backend_options: BackendOptions::default(),
+            link_args: Vec::new(),
+            warnings_as_errors: false,
+            suppress_warnings: false,
+            help: false,
+            version: false,
+        }
+    }
+}
+
+pub fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rcc: error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = parse_arguments()?;
+    if cli.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if cli.version {
+        println!("{VERSION}");
+        return Ok(());
+    }
+    if cli.inputs.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    if let Some(output) = &cli.output {
+        for input in &cli.inputs {
+            if let (Ok(input_path), Ok(output_path)) = (
+                std::fs::canonicalize(&input.path),
+                std::fs::canonicalize(output),
+            ) && input_path == output_path
+            {
+                return Err("input and output refer to the same file".into());
+            }
+        }
+    }
+    let sources: Vec<_> = cli
+        .inputs
+        .iter()
+        .filter(|input| input.kind == InputKind::Source)
+        .collect();
+    let objects: Vec<_> = cli
+        .inputs
+        .iter()
+        .filter(|input| input.kind == InputKind::Object)
+        .collect();
+
+    if cli.preprocess_only {
+        return preprocess_only(&cli, &sources);
+    }
+    if cli.inputs.iter().any(|input| input.kind == InputKind::Object)
+        && (cli.compile_only || cli.assemble_only || cli.syntax_only)
+    {
+        return Err("linker inputs cannot be combined with -c, -S or -fsyntax-only".into());
+    }
+    if (cli.compile_only || cli.assemble_only || cli.syntax_only) && cli.output.is_some() && sources.len() > 1 {
+        return Err("cannot specify -o with multiple input files in this mode".into());
+    }
+    if sources.is_empty() && !cli.compile_only && !cli.assemble_only && !cli.syntax_only {
+        return link_only(&cli, &objects);
+    }
+
+    let backend: Box<dyn Backend> = Box::new(backend::CraneliftBackend);
+    if std::env::var_os("RCC_TRACE").is_some() {
+        eprintln!("rcc-trace: backend {}", backend.name());
+    }
+    let temporary = tempfile::Builder::new()
+        .prefix("rcc-")
+        .tempdir()
+        .map_err(|error| format!("cannot create temporary directory: {error}"))?;
+    let mut compiled_objects = Vec::new();
+    for (index, input) in sources.iter().enumerate() {
+        let (frontend, program) = analyze(&cli, &input.path)?;
+        let object = backend.emit_object(&frontend, &program, &cli.backend_options)?;
+        if cli.syntax_only {
+            continue;
+        }
+        if cli.compile_only {
+            let output = match &cli.output {
+                Some(output) => output.clone(),
+                None => default_compile_output(&input.path, "obj"),
+            };
+            write_output(&output, &object)?;
+            continue;
+        }
+        if cli.assemble_only {
+            let output = match &cli.output {
+                Some(output) => output.clone(),
+                None => default_compile_output(&input.path, "s"),
+            };
+            write_assembly(&frontend, &object, &output, &temporary.path().join(format!("unit-{index}.obj")))?;
+            continue;
+        }
+        let object_path = temporary.path().join(format!("unit-{index}.obj"));
+        std::fs::write(&object_path, &object)
+            .map_err(|error| format!("cannot write temporary object: {error}"))?;
+        compiled_objects.push(object_path);
+    }
+    if cli.compile_only || cli.assemble_only || cli.syntax_only {
+        return Ok(());
+    }
+
+    let mut link_inputs = compiled_objects;
+    link_inputs.extend(objects.iter().map(|input| input.path.clone()));
+    let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
+    let clang = frontend::find_clang()?;
+    link::link(&clang, &link_inputs, &output, &cli.link_args)
+}
+
+fn link_only(cli: &Cli, objects: &[&Input]) -> Result<(), String> {
+    let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
+    let clang = frontend::find_clang()?;
+    let inputs: Vec<_> = objects.iter().map(|input| input.path.clone()).collect();
+    link::link(&clang, &inputs, &output, &cli.link_args)
+}
+
+fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program), String> {
+    let trace = std::env::var_os("RCC_TRACE").is_some();
+    if trace {
+        eprintln!("rcc-trace: parse");
+    }
+    let frontend = frontend::parse_with_options(input, &cli.pp_options)?;
+    if !cli.suppress_warnings {
+        for warning in &frontend.warnings {
+            eprintln!("{warning}");
+        }
+        if cli.warnings_as_errors && !frontend.warnings.is_empty() {
+            return Err("warnings treated as errors".into());
+        }
+    }
+    if trace {
+        eprintln!("rcc-trace: lower");
+    }
+    let program = lower::lower_to_arena(&frontend)?;
+    if trace {
+        eprintln!("rcc-trace: lowered {} expressions, {} statements", program.exprs.len(), program.stmts.len());
+    }
+    if trace {
+        eprintln!("rcc-trace: flatten done");
+    }
+    Ok((frontend, program))
+}
+
+fn preprocess_only(cli: &Cli, sources: &[&Input]) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err("no C source files to preprocess".into());
+    }
+    if cli.output.is_some() && sources.len() > 1 {
+        return Err("cannot specify -o with multiple input files when preprocessing".into());
+    }
+    let mut combined = String::new();
+    for input in sources {
+        let frontend = frontend::parse_with_options(&input.path, &cli.pp_options)?;
+        if !cli.suppress_warnings {
+            for warning in &frontend.warnings {
+                eprintln!("{warning}");
+            }
+        }
+        if let Some(output) = &cli.output {
+            write_output(output, frontend.text.as_bytes())?;
+        } else {
+            combined.push_str(&frontend.text);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+    }
+    if cli.output.is_none() {
+        print!("{combined}");
+    }
+    Ok(())
+}
+
+fn default_compile_output(input: &Path, extension: &str) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|stem| stem.to_os_string())
+        .unwrap_or_else(|| "output".into());
+    PathBuf::from(stem).with_extension(extension)
+}
+
+fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(format!("output directory {} does not exist", parent.display()));
+        }
+    }
+    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn write_assembly(
+    frontend: &frontend::Frontend,
+    object: &[u8],
+    output: &Path,
+    temporary_object: &Path,
+) -> Result<(), String> {
+    std::fs::write(temporary_object, object)
+        .map_err(|error| format!("cannot write temporary object: {error}"))?;
+    let objdump = frontend::clang_path_for_tool(&frontend.clang, "llvm-objdump");
+    let result = Command::new(&objdump)
+        .arg("-d")
+        .arg("--no-show-raw-insn")
+        .arg(temporary_object)
+        .output()
+        .map_err(|error| format!("cannot run {} for -S: {error}", objdump.display()))?;
+    if !result.status.success() {
+        return Err(format!(
+            "-S failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    let mut text = format!(
+        "; rcc assembly listing generated from the rcc-emitted object\n; target: x86_64-pc-windows-msvc\n"
+    );
+    text.push_str(&String::from_utf8_lossy(&result.stdout));
+    write_output(output, text.as_bytes())
+}
+
+fn parse_arguments() -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    let mut options = true;
+    let mut forced_language: Option<InputKind> = None;
+
+    while let Some(argument) = arguments.next() {
+        let text = argument
+            .to_str()
+            .ok_or_else(|| format!("argument is not valid Unicode: {argument:?}"))?
+            .to_string();
+        if options && text == "--" {
+            options = false;
+            continue;
+        }
+        if options && text.starts_with('-') && text != "-" {
+            match text.as_str() {
+                "-h" | "--help" => cli.help = true,
+                "--version" => cli.version = true,
+                "-E" => cli.preprocess_only = true,
+                "-c" => cli.compile_only = true,
+                "-S" => cli.assemble_only = true,
+                "-fsyntax-only" => cli.syntax_only = true,
+                "-o" => {
+                    if cli.output.is_some() {
+                        return Err("output specified more than once".into());
+                    }
+                    cli.output = Some(PathBuf::from(take_value(&mut arguments, "-o")?));
+                }
+                "-I" => cli
+                    .pp_options
+                    .include_dirs
+                    .push(PathBuf::from(take_value(&mut arguments, "-I")?)),
+                "-isystem" => cli
+                    .pp_options
+                    .system_include_dirs
+                    .push(PathBuf::from(take_value(&mut arguments, "-isystem")?)),
+                "-include" => cli
+                    .pp_options
+                    .forced_includes
+                    .push(PathBuf::from(take_value(&mut arguments, "-include")?)),
+                "-D" => {
+                    let value = take_string(&mut arguments, "-D")?;
+                    cli.pp_options.macro_ops.push(MacroOp::Define(value));
+                }
+                "-U" => {
+                    let value = take_string(&mut arguments, "-U")?;
+                    cli.pp_options.macro_ops.push(MacroOp::Undef(value));
+                }
+                "-x" => {
+                    let language = take_string(&mut arguments, "-x")?;
+                    forced_language = match language.as_str() {
+                        "c" => Some(InputKind::Source),
+                        "none" => None,
+                        other => return Err(format!("unsupported language for -x: {other}")),
+                    };
+                }
+                "-m64" => {}
+                "-m32" => return Err("only x86-64 Windows targeting is supported".into()),
+                "-pthread" => {}
+                "-static" | "-shared" => cli.link_args.push(text.clone()),
+                "-w" => cli.suppress_warnings = true,
+                "-Werror" | "-Werror=all" => cli.warnings_as_errors = true,
+                "-Werror=cpp" => cli.warnings_as_errors = true,
+                "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => {
+                    cli.backend_options.opt_level = "speed".into();
+                }
+                "-O0" => cli.backend_options.opt_level = "none".into(),
+                "-Os" | "-Oz" => cli.backend_options.opt_level = "speed_and_size".into(),
+                "-Xlinker" => {
+                    cli.link_args.push("-Xlinker".into());
+                    cli.link_args.push(take_string(&mut arguments, "-Xlinker")?);
+                }
+                "-l" => {
+                    cli.link_args.push("-l".into());
+                    cli.link_args.push(take_string(&mut arguments, "-l")?);
+                }
+                "-L" => {
+                    cli.link_args.push("-L".into());
+                    cli.link_args.push(take_string(&mut arguments, "-L")?);
+                }
+                _ => {
+                    if let Some(rest) = text.strip_prefix("-o") {
+                        if !rest.is_empty() {
+                            if cli.output.is_some() {
+                                return Err("output specified more than once".into());
+                            }
+                            cli.output = Some(PathBuf::from(rest));
+                            continue;
+                        }
+                    }
+                    if let Some(rest) = text.strip_prefix("-I") {
+                        if !rest.is_empty() {
+                            cli.pp_options.include_dirs.push(PathBuf::from(rest));
+                            continue;
+                        }
+                    }
+                    if let Some(rest) = text.strip_prefix("-D") {
+                        if !rest.is_empty() {
+                            cli.pp_options.macro_ops.push(MacroOp::Define(rest.to_string()));
+                            continue;
+                        }
+                    }
+                    if let Some(rest) = text.strip_prefix("-U") {
+                        if !rest.is_empty() {
+                            cli.pp_options.macro_ops.push(MacroOp::Undef(rest.to_string()));
+                            continue;
+                        }
+                    }
+                    if let Some(rest) = text.strip_prefix("-std=") {
+                        cli.pp_options.standard =
+                            CStandard::parse(rest).ok_or_else(|| format!("unsupported C standard: {rest}"))?;
+                        continue;
+                    }
+                    if let Some(rest) = text.strip_prefix("-l") {
+                        if !rest.is_empty() {
+                            cli.link_args.push(format!("-l{rest}"));
+                            continue;
+                        }
+                    }
+                    if let Some(rest) = text.strip_prefix("-L") {
+                        if !rest.is_empty() {
+                            cli.link_args.push(format!("-L{rest}"));
+                            continue;
+                        }
+                    }
+                    if text.starts_with("-Wl,") {
+                        cli.link_args.push(text.clone());
+                        continue;
+                    }
+                    if text.starts_with("-W") {
+                        if text.starts_with("-Werror") {
+                            cli.warnings_as_errors = true;
+                        }
+                        continue;
+                    }
+                    if text.starts_with("-g") {
+                        continue;
+                    }
+                    if text.starts_with("-f") {
+                        // GCC/Clang compatibility switches that do not change the
+                        // supported object model. Unknown -f flags are accepted so
+                        // build systems can pass their usual spellings.
+                        continue;
+                    }
+                    if text.starts_with("--target=") {
+                        let target = &text["--target=".len()..];
+                        if target != "x86_64-pc-windows-msvc" && target != "x86_64-w64-windows-gnu" {
+                            return Err(format!("unsupported target: {target}"));
+                        }
+                        continue;
+                    }
+                    return Err(format!("unsupported option: {text}"));
+                }
+            }
+            if let Some(rest) = text.strip_prefix("-std=") {
+                cli.pp_options.standard =
+                    CStandard::parse(rest).ok_or_else(|| format!("unsupported C standard: {rest}"))?;
+            }
+            continue;
+        }
+
+        let path = PathBuf::from(&text);
+        let kind = forced_language.unwrap_or_else(|| classify_input(&path));
+        cli.inputs.push(Input { path, kind });
+    }
+    if cli.inputs.iter().any(|input| input.path == Path::new("-")) {
+        return Err("reading source from standard input is not supported".into());
+    }
+    Ok(cli)
+}
+
+fn classify_input(path: &Path) -> InputKind {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "c" | "i" | "h" => InputKind::Source,
+        _ => InputKind::Object,
+    }
+}
+
+fn take_value(
+    arguments: &mut impl Iterator<Item = std::ffi::OsString>,
+    option: &str,
+) -> Result<std::ffi::OsString, String> {
+    arguments
+        .next()
+        .ok_or_else(|| format!("{option} requires an argument"))
+}
+
+fn take_string(
+    arguments: &mut impl Iterator<Item = std::ffi::OsString>,
+    option: &str,
+) -> Result<String, String> {
+    take_value(arguments, option)?
+        .into_string()
+        .map_err(|value| format!("{option} argument is not valid Unicode: {value:?}"))
+}

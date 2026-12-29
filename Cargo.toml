@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 cpp_parser = "0.7.1"
 cpp_toolchain = "0.7.1"
-cpp_code_analysis = "0.7.1"
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"
 cranelift-module = "0.139.1"

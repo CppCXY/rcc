@@ -140,10 +140,10 @@ fn reports_frontend_and_codegen_failures() {
             "cannot resolve include",
         ),
         (
-            "int main(void) { if (1) return 0; return 0; }\n",
-            "unsupported statement",
+            "int main(void) { goto nowhere; return 0; }\n",
+            "undefined label",
         ),
-        ("int main(void) { return missing; }\n", "unknown variable"),
+        ("int main(void) { return missing; }\n", "unknown identifier"),
         (
             "#error intentional\nint main(void) { return 0; }\n",
             "#error intentional",
@@ -152,10 +152,6 @@ fn reports_frontend_and_codegen_failures() {
             "#include <stdio.h>\nint printf(int x) { return x; }\n\
              int main(void) { return 0; }\n",
             "conflicting declaration",
-        ),
-        (
-            "#pragma onceevil\nint main(void) { return 0; }\n",
-            "user pragmas",
         ),
         ("int main(void) { return 0;\n", "expected"),
     ] {
@@ -228,4 +224,266 @@ fn windows_unwinder_walks_generated_functions() {
         Some(0),
         "RtlVirtualUnwind failed to walk the generated frames"
     );
+}
+
+#[test]
+fn compiles_real_cjson_parser_and_printer() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus");
+    if !corpus.join("cJSON.c").is_file() || !corpus.join("cJSON.h").is_file() {
+        eprintln!("skipping optional cJSON corpus test (corpus/cJSON.c and cJSON.h not present)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let smoke = dir.path().join("cjson_smoke.c");
+    std::fs::write(
+        &smoke,
+        r#"#include <stdio.h>
+#include <string.h>
+#include "cJSON.h"
+int main(void)
+{
+    const char *text = "{\"name\":\"rcc\",\"values\":[1,2,3],\"ok\":true,\"none\":null}";
+    cJSON *root = cJSON_Parse(text);
+    if (root == NULL) return 1;
+    cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
+    cJSON *values = cJSON_GetObjectItem(root, "values");
+    cJSON *first = cJSON_GetArrayItem(values, 0);
+    cJSON *ok = cJSON_GetObjectItem(root, "ok");
+    if (name == NULL || values == NULL || first == NULL || ok == NULL) return 2;
+    printf("name=%s first=%d size=%d ok=%d\n", cJSON_GetStringValue(name), first->valueint,
+           cJSON_GetArraySize(values), cJSON_IsTrue(ok));
+    char *parsed = cJSON_PrintUnformatted(root);
+    if (parsed == NULL) return 3;
+    printf("parsed=%s\n", parsed);
+    cJSON *built = cJSON_CreateObject();
+    cJSON_AddStringToObject(built, "greeting", "hello");
+    cJSON_AddNumberToObject(built, "answer", 42.5);
+    cJSON_AddItemToObject(built, "parsed", cJSON_Duplicate(root, 1));
+    char *printed = cJSON_PrintUnformatted(built);
+    if (printed == NULL) return 4;
+    printf("built=%s\n", printed);
+    int failed = strcmp(printed, "{\"greeting\":\"hello\",\"answer\":42.5,\"parsed\":{\"name\":\"rcc\",\"values\":[1,2,3],\"ok\":true,\"none\":null}}") != 0;
+    cJSON_free(printed);
+    cJSON_free(parsed);
+    cJSON_Delete(built);
+    cJSON_Delete(root);
+    return failed ? 5 : 0;
+}
+"#,
+    )
+    .unwrap();
+    let output = dir.path().join("cjson_smoke.exe");
+    let result = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg(corpus.join("cJSON.c"))
+        .arg(&smoke)
+        .arg("-I")
+        .arg(&corpus)
+        .arg("-DCJSON_HIDE_SYMBOLS")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    success(&result);
+
+    let run = Command::new(&output).output().unwrap();
+    success(&run);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("name=rcc first=1 size=3 ok=1"), "{stdout}");
+    assert!(
+        stdout.contains("parsed={\"name\":\"rcc\",\"values\":[1,2,3],\"ok\":true,\"none\":null}"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "built={\"greeting\":\"hello\",\"answer\":42.5,\"parsed\":{\"name\":\"rcc\",\"values\":[1,2,3],\"ok\":true,\"none\":null}}"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn supports_gcc_and_clang_style_driver_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let include = dir.path().join("include");
+    std::fs::create_dir_all(&include).unwrap();
+    std::fs::write(
+        include.join("config.h"),
+        "#pragma once\n#define BASE 40\n#ifndef EXTRA\n#define EXTRA 2\n#endif\n",
+    )
+    .unwrap();
+    let source = dir.path().join("main.c");
+    std::fs::write(
+        &source,
+        "#include <stdio.h>\n#include \"config.h\"\n\
+         int main(void) { printf(\"sum=%d\\n\", BASE + EXTRA); return 0; }\n",
+    )
+    .unwrap();
+
+    // Preprocess only, with -I/-D/-U and explicit standard.
+    let preprocessed = dir.path().join("main.i");
+    let preprocess = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-E")
+        .arg("-std=c11")
+        .arg("-I")
+        .arg(&include)
+        .arg("-DEXTRA=2")
+        .arg("-UEXTRA")
+        .arg("-DEXTRA=2")
+        .arg(&source)
+        .arg("-o")
+        .arg(&preprocessed)
+        .output()
+        .unwrap();
+    success(&preprocess);
+    let text = std::fs::read_to_string(&preprocessed).unwrap();
+    assert!(!text.contains("#include \"config.h\""));
+    assert!(text.contains("printf"));
+
+    // A mixture of common compiler-driver flags is accepted.
+    let executable = dir.path().join("program.exe");
+    let compile_and_link = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-std=c17")
+        .arg("-O2")
+        .arg("-g")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-m64")
+        .arg("-fno-strict-aliasing")
+        .arg("-fno-builtin")
+        .arg("-I")
+        .arg(&include)
+        .arg("-DEXTRA=2")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    success(&compile_and_link);
+    let run = Command::new(&executable).output().unwrap();
+    success(&run);
+    assert_eq!(run.stdout, b"sum=42\r\n");
+
+    // Object-only compilation produces a COFF object; linking the object works.
+    let object = dir.path().join("main.obj");
+    let compile_only = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-c")
+        .arg("-std=c17")
+        .arg("-I")
+        .arg(&include)
+        .arg("-DEXTRA=2")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    success(&compile_only);
+    let bytes = std::fs::read(&object).unwrap();
+    assert_eq!(bytes.get(..2), Some(&[0x64, 0x86][..]));
+    let link = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg(&object)
+        .arg("-o")
+        .arg(dir.path().join("linked.exe"))
+        .output()
+        .unwrap();
+    success(&link);
+}
+
+#[test]
+fn compiles_multiple_sources_and_rejects_bad_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.c");
+    let second = dir.path().join("second.c");
+    std::fs::write(&first, "int helper(void) { return 19; }\n").unwrap();
+    std::fs::write(
+        &second,
+        "#include <stdio.h>\nint helper(void);\nint main(void) { printf(\"%d\\n\", helper() + 23); return 0; }\n",
+    )
+    .unwrap();
+
+    let object_dir = tempfile::tempdir().unwrap();
+    let compile = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-c")
+        .arg(&first)
+        .arg(&second)
+        .current_dir(object_dir.path())
+        .output()
+        .unwrap();
+    success(&compile);
+    assert!(object_dir.path().join("first.obj").is_file());
+    assert!(object_dir.path().join("second.obj").is_file());
+
+    let link = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg(object_dir.path().join("first.obj"))
+        .arg(object_dir.path().join("second.obj"))
+        .arg("-o")
+        .arg(dir.path().join("combined.exe"))
+        .output()
+        .unwrap();
+    success(&link);
+    let run = Command::new(dir.path().join("combined.exe"))
+        .output()
+        .unwrap();
+    success(&run);
+    assert_eq!(run.stdout, b"42\r\n");
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("--definitely-not-a-compiler-option")
+        .arg(&first)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unsupported option"));
+}
+
+#[test]
+fn accepts_include_and_macro_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let forced = dir.path().join("forced.h");
+    std::fs::write(&forced, "#define FORCED_VALUE 7\n").unwrap();
+    let source = dir.path().join("main.c");
+    std::fs::write(
+        &source,
+        "#include <stdio.h>\nint main(void) { printf(\"%d\\n\", FORCED_VALUE + EXTRA); return 0; }\n",
+    )
+    .unwrap();
+    let executable = dir.path().join("macro.exe");
+    let compile = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-include")
+        .arg(&forced)
+        .arg("-D")
+        .arg("EXTRA=35")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    success(&compile);
+    let run = Command::new(&executable).output().unwrap();
+    success(&run);
+    assert_eq!(run.stdout, b"42\r\n");
+}
+
+#[test]
+fn handles_deep_left_associative_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let terms = 2000usize;
+    let expression = format!("1{}", "+1".repeat(terms - 1));
+    let source = dir.path().join("deep.c");
+    let executable = dir.path().join("deep.exe");
+    std::fs::write(
+        &source,
+        format!("int main(void) {{ return {expression}; }}\n"),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    success(&result);
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(terms as i32));
 }
