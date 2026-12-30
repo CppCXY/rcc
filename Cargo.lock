@@ -96,6 +96,8 @@ checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
 [[package]]
 name = "cpp_parser"
 version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0780efc7ec6f26dbf76da4e64a48c3645e85bdcdeadd8de13d0b09bc86f6b07"
 dependencies = [
  "rowan",
  "rust-i18n",
@@ -106,6 +108,8 @@ dependencies = [
 [[package]]
 name = "cpp_toolchain"
 version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7abd25279a326134f373518dcc8eb8b0b254cc6e0a6e232cf4848afbb97729bd"
 dependencies = [
  "cpp_parser",
  "encoding",

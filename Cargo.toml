@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cpp_parser = { path = "../cpp_ls/crates/cpp_parser" }
-cpp_toolchain = { path = "../cpp_ls/crates/cpp_toolchain" }
+cpp_parser = "0.7.2"
+cpp_toolchain = "0.7.2"
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"
 cranelift-module = "0.139.1"
