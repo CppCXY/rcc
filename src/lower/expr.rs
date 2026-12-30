@@ -1,7 +1,7 @@
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use super::support::{
-    builtin_callee_name, compound_operator, node_identifier, parse_char_literal,
+    builtin_callee_name, builtin_type, compound_operator, node_identifier, parse_char_literal,
     parse_float_literal, parse_int_literal, promote_integer, usual_arithmetic,
 };
 use super::{
@@ -1005,9 +1005,205 @@ impl Lowerer<'_> {
                 let huge = make_conditional(self, is_inf, values[1], finite);
                 return Ok(make_conditional(self, isnan, values[0], huge));
             }
+            "__builtin_offsetof" => return self.offsetof_builtin(arguments, node),
             _ => {}
         }
         Err(self.error(node, format!("unsupported compiler builtin {name}")))
+    }
+
+    fn offsetof_builtin(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let (type_tokens, member_tokens) = self.offsetof_arguments(arguments, node)?;
+        let ty = self.offsetof_type(&type_tokens, node)?;
+        let member_offset = self.offsetof_member(ty, &member_tokens, node)?;
+        let size_t = self.program.types.ulong_long();
+        Ok(self.add_expr(
+            ExprKind::Int(i128::try_from(member_offset).map_err(|_| {
+                self.error(node, "offsetof result does not fit in an integer constant")
+            })?),
+            size_t,
+            offset(node),
+        ))
+    }
+
+    fn offsetof_arguments(
+        &self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<(Vec<cpp_parser::CppSyntaxToken>, Vec<cpp_parser::CppSyntaxToken>), String> {
+        if arguments.len() == 2 {
+            let type_tokens = all_tokens(&arguments[0])
+                .filter(|token| !is_trivia(token))
+                .collect();
+            let member_tokens = all_tokens(&arguments[1])
+                .filter(|token| !is_trivia(token))
+                .collect();
+            return Ok((type_tokens, member_tokens));
+        }
+        if arguments.len() == 1 && is_kind(&arguments[0], K::ArgumentList) {
+            let mut tokens: Vec<_> = all_tokens(&arguments[0])
+                .filter(|token| !is_trivia(token))
+                .collect();
+            if tokens
+                .first()
+                .is_some_and(|token| token.kind() == CppKind::Token(Tok::LeftParen))
+            {
+                tokens.remove(0);
+            }
+            if tokens
+                .last()
+                .is_some_and(|token| token.kind() == CppKind::Token(Tok::RightParen))
+            {
+                tokens.pop();
+            }
+            let comma = tokens
+                .iter()
+                .position(|token| token.kind() == CppKind::Token(Tok::Comma))
+                .ok_or_else(|| self.error(node, "__builtin_offsetof needs a type and a member"))?;
+            let member_tokens = tokens.split_off(comma + 1);
+            tokens.pop();
+            return Ok((tokens, member_tokens));
+        }
+        Err(self.error(
+            node,
+            "__builtin_offsetof expects a type name and a member designator",
+        ))
+    }
+
+    fn offsetof_type(
+        &mut self,
+        tokens: &[cpp_parser::CppSyntaxToken],
+        node: &CppSyntaxNode,
+    ) -> Result<TypeId, String> {
+        let words: Vec<&str> = tokens
+            .iter()
+            .map(|token| token.text())
+            .filter(|word| {
+                !matches!(
+                    *word,
+                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
+                )
+            })
+            .collect();
+        if words.is_empty() {
+            return Err(self.error(node, "__builtin_offsetof has no type argument"));
+        }
+        if matches!(words[0], "struct" | "union") {
+            if words.len() != 2 {
+                return Err(self.error(node, "invalid record type in __builtin_offsetof"));
+            }
+            let record = self.lookup_tag(words[1]).ok_or_else(|| {
+                self.error(node, format!("unknown record type {}", words[1]))
+            })?;
+            return Ok(self
+                .program
+                .types
+                .record_type(record, words[0] == "union"));
+        }
+        if words.len() == 1
+            && let Some(ty) = self.lookup_typedef(words[0])
+        {
+            return Ok(ty);
+        }
+        let words: Vec<String> = words.into_iter().map(str::to_string).collect();
+        builtin_type(&mut self.program.types, &words)
+            .ok_or_else(|| self.error(node, "unsupported type in __builtin_offsetof"))
+    }
+
+    fn offsetof_member(
+        &self,
+        mut ty: TypeId,
+        tokens: &[cpp_parser::CppSyntaxToken],
+        node: &CppSyntaxNode,
+    ) -> Result<usize, String> {
+        if tokens.is_empty() {
+            return Err(self.error(node, "__builtin_offsetof has no member designator"));
+        }
+        let mut offset = 0usize;
+        let mut index = 0usize;
+        let mut expect_member = true;
+        while index < tokens.len() {
+            if expect_member {
+                let token = &tokens[index];
+                if token.kind() != CppKind::Token(Tok::Identifier) {
+                    return Err(self.error(node, "unsupported __builtin_offsetof member designator"));
+                }
+                let field = self.program.types.field(ty, token.text()).ok_or_else(|| {
+                    self.error(
+                        node,
+                        format!("offsetof: type has no member {}", token.text()),
+                    )
+                })?;
+                offset = offset
+                    .checked_add(field.offset)
+                    .ok_or_else(|| self.error(node, "offsetof member offset overflow"))?;
+                ty = field.ty;
+                index += 1;
+                expect_member = false;
+                continue;
+            }
+            match tokens[index].kind() {
+                CppKind::Token(Tok::Dot) => {
+                    index += 1;
+                    expect_member = true;
+                }
+                CppKind::Token(Tok::LeftBracket) => {
+                    index += 1;
+                    let start = index;
+                    while index < tokens.len()
+                        && tokens[index].kind() != CppKind::Token(Tok::RightBracket)
+                    {
+                        index += 1;
+                    }
+                    if index == start || index == tokens.len() {
+                        return Err(self.error(node, "invalid array index in __builtin_offsetof"));
+                    }
+                    if index - start != 1 {
+                        return Err(self.error(
+                            node,
+                            "only a literal array index is supported in __builtin_offsetof",
+                        ));
+                    }
+                    let (value, _) = parse_int_literal(tokens[start].text())
+                        .map_err(|message| self.error(node, message))?;
+                    let TypeKind::Array(element, length) = self.program.types.kind(ty).clone()
+                    else {
+                        return Err(self.error(
+                            node,
+                            "__builtin_offsetof array index on a non-array member",
+                        ));
+                    };
+                    let value = usize::try_from(value)
+                        .map_err(|_| self.error(node, "offsetof array index is too large"))?;
+                    if let Some(length) = length
+                        && value >= length
+                    {
+                        return Err(self.error(node, "offsetof array index is out of bounds"));
+                    }
+                    let size = self.program.types.size_of(element).ok_or_else(|| {
+                        self.error(node, "offsetof array element has incomplete size")
+                    })?;
+                    let advance = value
+                        .checked_mul(size)
+                        .ok_or_else(|| self.error(node, "offsetof array index overflow"))?;
+                    offset = offset
+                        .checked_add(advance)
+                        .ok_or_else(|| self.error(node, "offsetof member offset overflow"))?;
+                    ty = element;
+                    index += 1;
+                }
+                _ => {
+                    return Err(self.error(node, "unsupported __builtin_offsetof member designator"));
+                }
+            }
+        }
+        if expect_member {
+            return Err(self.error(node, "incomplete __builtin_offsetof member designator"));
+        }
+        Ok(offset)
     }
 
     fn index_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {

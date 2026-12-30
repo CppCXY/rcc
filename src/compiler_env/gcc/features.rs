@@ -19,6 +19,7 @@ const BUILTINS: &[&str] = &[
     "__builtin_nan",
     "__builtin_nanf",
     "__builtin_nanl",
+    "__builtin_offsetof",
 ];
 
 /// Declaration attributes that are harmless to accept and ignore. Attributes

@@ -642,7 +642,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn lookup_typedef(&self, name: &str) -> Option<TypeId> {
+    pub(super) fn lookup_typedef(&self, name: &str) -> Option<TypeId> {
         for scope in self.scopes.iter().rev() {
             if let Some(ty) = scope.typedefs.get(name) {
                 return Some(*ty);
@@ -651,7 +651,7 @@ impl Lowerer<'_> {
         None
     }
 
-    fn lookup_tag(&self, name: &str) -> Option<RecordId> {
+    pub(super) fn lookup_tag(&self, name: &str) -> Option<RecordId> {
         for scope in self.scopes.iter().rev() {
             if let Some(id) = scope.tags.get(name) {
                 return Some(*id);

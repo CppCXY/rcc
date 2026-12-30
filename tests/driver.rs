@@ -571,3 +571,42 @@ fn emits_disassembly_without_llvm_or_clang_on_path() {
     assert!(text.contains("COFF OBJECT"), "{text}");
     assert!(text.contains("add"), "{text}");
 }
+
+#[test]
+fn handles_guarded_recursive_includes_macro_operators_and_offsetof() {
+    let dir = tempfile::tempdir().unwrap();
+    let include = dir.path().join("include");
+    std::fs::create_dir_all(&include).unwrap();
+    std::fs::write(
+        include.join("a.h"),
+        "#ifndef RCC_TEST_A_H\n#define RCC_TEST_A_H\n#include \"b.h\"\n\
+         struct Pair { int a; double b; };\n#endif\n",
+    )
+    .unwrap();
+    std::fs::write(
+        include.join("b.h"),
+        "#ifndef RCC_TEST_B_H\n#define RCC_TEST_B_H\n#include \"a.h\"\n#endif\n",
+    )
+    .unwrap();
+    let source = dir.path().join("main.c");
+    std::fs::write(
+        &source,
+        "#include <stdio.h>\n#include <stddef.h>\n#include \"a.h\"\n#include \"b.h\"\n\
+         #define GE(a, b) ((a) >= (b))\n\
+         int main(void) { printf(\"offset=%d ge=%d\\n\", (int)offsetof(struct Pair, b), GE(3, 2)); return 0; }\n",
+    )
+    .unwrap();
+    let executable = dir.path().join("main.exe");
+    let result = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-I")
+        .arg(&include)
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    success(&result);
+    let run = Command::new(&executable).output().unwrap();
+    success(&run);
+    assert_eq!(run.stdout, b"offset=8 ge=1\r\n");
+}

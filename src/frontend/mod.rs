@@ -6,10 +6,10 @@ use cpp_parser::{
     CppParser, CppSyntaxTree, CppTokenData, CppTokenKind, Dialect, LexerConfig, ParserConfig,
     features, lex,
 };
+use cpp_toolchain::guards::Guard as IncludeGuard;
 use cpp_toolchain::{
     Branch, Directive, DirectiveKind, Include, IncludeForm, Lookup, MacroTable, MacroValues, Value,
     cooked::{CookingState, cook_with_search_and_state_and_features, split_a_header_operand},
-    expand::Origin,
     token::is_trivia,
 };
 
@@ -224,8 +224,8 @@ pub fn parse_with_options(
         sources: HashMap::new(),
         text: String::new(),
         spans: Vec::new(),
-        previous_source_end: None,
         once_files: HashSet::new(),
+        file_guards: HashMap::new(),
         stack: Vec::new(),
         warnings: Vec::new(),
     };
@@ -397,8 +397,8 @@ struct Preprocessor<'a> {
     sources: HashMap<PathBuf, String>,
     text: String,
     spans: Vec<UnitSpan>,
-    previous_source_end: Option<(u32, usize)>,
     once_files: HashSet<PathBuf>,
+    file_guards: HashMap<PathBuf, IncludeGuard>,
     stack: Vec<PathBuf>,
     warnings: Vec<String>,
 }
@@ -449,8 +449,10 @@ impl Preprocessor<'_> {
         if self.once_files.contains(&canonical) {
             return Ok(());
         }
-        if self.stack.iter().any(|active| active == &canonical) {
-            return Err(format!("include cycle involving {}", canonical.display()));
+        if let Some(guard) = self.file_guards.get(&canonical)
+            && guard.blocks_a_visit(|name| self.state.macros.get(name).is_some())
+        {
+            return Ok(());
         }
         if self.stack.len() >= 160 {
             return Err(format!(
@@ -478,6 +480,8 @@ impl Preprocessor<'_> {
             .to_path_buf();
         let (tokens, _) = lex(&source, &LexerConfig::default());
         let directives = cpp_toolchain::scan_directives(&source, &tokens);
+        let guard = cpp_toolchain::guards::detect_guard_from_tokens(&directives, &tokens);
+        self.file_guards.insert(path.to_path_buf(), guard);
         let mut frames: Vec<IfFrame> = Vec::new();
 
         // Walk the file in segments. `run_start` is the first token not yet cooked or skipped.
@@ -726,28 +730,29 @@ impl Preprocessor<'_> {
                 path.display()
             ));
         }
-        for token in &cooked.tokens {
-            let written = token.diagnostic_range();
-            let is_source = matches!(token.origin, Origin::Source);
-            let adjacent =
-                is_source && self.previous_source_end == Some((file_id, written.start_offset));
-            let spelling = token.text();
-            if spelling.is_empty() {
+        let rendered = cooked.render();
+        if rendered.text.is_empty() {
+            return Ok(());
+        }
+        // Segments are split at directive lines, so a separator between
+        // rendered runs is always safe. Inside a run, cpp_toolchain's renderer
+        // preserves adjacency of cooked tokens such as `>` + `=` and avoids
+        // gluing together spellings that would lex as a different token.
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        let base = self.text.len();
+        self.text.push_str(&rendered.text);
+        for span in &rendered.spans {
+            if span.cooked.is_empty() {
                 continue;
             }
-            if !self.text.is_empty() && !adjacent {
-                self.text.push(' ');
-            }
-            let start = self.text.len();
-            self.text.push_str(spelling);
-            let end = self.text.len();
             self.spans.push(UnitSpan {
-                cooked_start: start,
-                cooked_end: end,
-                written_start: written.start_offset,
+                cooked_start: base + span.cooked.start_offset,
+                cooked_end: base + span.cooked.end_offset(),
+                written_start: span.reported.start_offset,
                 file: file_id,
             });
-            self.previous_source_end = is_source.then_some((file_id, written.end_offset()));
         }
         Ok(())
     }
