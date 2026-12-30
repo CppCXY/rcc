@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{
     self, Block, InstBuilder, JumpTableData, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
@@ -8,7 +8,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::settings::Configurable;
 use cranelift_codegen::{isa, settings};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
@@ -215,11 +215,24 @@ fn object(
             })?;
     }
 
+    let promotions: Vec<Option<LocalPromotion>> = program
+        .functions
+        .iter()
+        .map(|function| {
+            function
+                .body
+                .map(|_| analyze_local_promotion(program, function))
+        })
+        .collect();
+    let readonly_label_tables = readonly_label_tables(program, &promotions);
     let mut unwind_records = Vec::new();
     for (function_id, function) in program.functions.iter().enumerate() {
         if function.body.is_none() {
             continue;
         }
+        let promotion = promotions[function_id]
+            .as_ref()
+            .ok_or_else(|| frontend.error(function.offset, "missing function analysis"))?;
         if let Some(function_unwind) = define_function(
             frontend,
             program,
@@ -228,6 +241,8 @@ fn object(
             &mut module,
             function_id,
             function,
+            promotion,
+            &readonly_label_tables,
             options.unwind,
             abi,
         )? {
@@ -266,6 +281,8 @@ fn define_function(
     module: &mut ObjectModule,
     function_id: FunctionId,
     function: &hir::Function,
+    promotion: &LocalPromotion,
+    readonly_label_tables: &HashSet<GlobalId>,
     unwind_policy: UnwindPolicy,
     abi: &'static dyn Abi,
 ) -> Result<Option<unwind::FunctionUnwind>, String> {
@@ -320,6 +337,38 @@ fn define_function(
             .collect::<Option<_>>()
             .ok_or_else(|| "label identifiers are not contiguous".to_string())?;
 
+        // Tables proven read-only can dispatch on the table index directly,
+        // avoiding the load of a synthetic label id at each computed goto.
+        let mut table_dispatches = HashMap::new();
+        let mut table_globals = promotion
+            .safe_table_uses
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        table_globals.sort_unstable();
+        for global in table_globals {
+            if !readonly_label_tables.contains(&global) {
+                continue;
+            }
+            let Some(targets) =
+                label_table_targets(program, global, &label_targets, function.label_base)
+            else {
+                continue;
+            };
+            let block = builder.create_block();
+            let index = builder.declare_var(types::I32);
+            let zero = builder.ins().iconst(types::I32, 0);
+            builder.def_var(index, zero);
+            table_dispatches.insert(
+                global,
+                TableDispatch {
+                    block,
+                    index,
+                    targets,
+                },
+            );
+        }
+
         let mem_flags = MemFlagsData::new();
         let target = module.target_config();
         let mut emitter = Emitter {
@@ -330,6 +379,10 @@ fn define_function(
             module,
             builder,
             slots: HashMap::new(),
+            variables: HashMap::new(),
+            computed_goto: None,
+            table_dispatches,
+            generic_computed_goto_used: false,
             mem_flags,
             current: Some(entry),
             terminated: false,
@@ -348,6 +401,29 @@ fn define_function(
             variadic_thunk_counter: 0,
         };
 
+        if promotion.computed_goto {
+            let block = emitter.new_block();
+            let trap = emitter.new_block();
+            let index = emitter.builder.declare_var(types::I32);
+            let zero = emitter.builder.ins().iconst(types::I32, 0);
+            emitter.builder.def_var(index, zero);
+            emitter.computed_goto = Some(ComputedGotoDispatch { block, index, trap });
+        }
+
+        for &local in &promotion.declared {
+            if promotion.address_taken.contains(&local) {
+                continue;
+            }
+            let local_data = &program.locals[local];
+            let ir_ty = abi
+                .scalar_type(emitter.module, &program.types, local_data.ty)
+                .map_err(|message| frontend.error(local_data.offset, message))?;
+            let variable = emitter.builder.declare_var(ir_ty);
+            let zero = emitter.zero_value(ir_ty);
+            emitter.builder.def_var(variable, zero);
+            emitter.variables.insert(local, variable);
+        }
+
         let mut argument_index = usize::from(function_plan.sret);
         if function_plan.sret {
             emitter.return_pointer = Some(*arguments.first().ok_or_else(|| {
@@ -355,10 +431,24 @@ fn define_function(
             })?);
         }
         for (local, plan) in function.parameters.iter().zip(&function_plan.parameters) {
+            let ty = program.locals[*local].ty;
+            if let Some(variable) = emitter.variables.get(local).copied() {
+                if !matches!(plan, ValuePlan::Scalar) {
+                    return Err(frontend.error(
+                        program.locals[*local].offset,
+                        "internal error: promoted parameter is not passed as a scalar",
+                    ));
+                }
+                let value = *arguments
+                    .get(argument_index)
+                    .ok_or_else(|| "function is missing a parameter value".to_string())?;
+                emitter.define_variable(variable, ty, value)?;
+                argument_index += 1;
+                continue;
+            }
             let slot = emitter.slot_for(*local)?;
             let ptr_type = emitter.ptr_ty();
             let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
-            let ty = program.locals[*local].ty;
             match plan {
                 ValuePlan::Scalar => {
                     let value = *arguments
@@ -452,6 +542,7 @@ fn define_function(
 
         emitter.statement(body)?;
         emitter.finish(function, result)?;
+        emitter.finish_computed_goto()?;
         emitter.builder.seal_all_blocks();
         emitter.builder.finalize(target);
     }
@@ -507,6 +598,388 @@ fn collect_labels(program: &hir::Program, statement: StmtId, labels: &mut Vec<St
     }
 }
 
+/// Per-function facts gathered before lowering: scalar locals that may stay in
+/// SSA, computed-goto usage, and global accesses used to prove label tables
+/// immutable.
+struct LocalPromotion {
+    declared: Vec<LocalId>,
+    address_taken: HashSet<LocalId>,
+    computed_goto: bool,
+    safe_table_uses: HashSet<GlobalId>,
+    other_global_uses: HashSet<GlobalId>,
+}
+
+fn label_table_dispatch(program: &hir::Program, expression: ExprId) -> Option<(GlobalId, ExprId)> {
+    let hir::ExprKind::Index { base, index } = &program.expr(expression).kind else {
+        return None;
+    };
+    let hir::ExprKind::Decay(inner) = &program.expr(*base).kind else {
+        return None;
+    };
+    let hir::ExprKind::Global(global) = &program.expr(*inner).kind else {
+        return None;
+    };
+    Some((*global, *index))
+}
+
+fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local) -> bool {
+    local.storage == LocalStorage::Stack
+        && (types.is_integer(local.ty)
+            || types.is_pointer(local.ty)
+            || matches!(types.kind(local.ty), TypeKind::Float | TypeKind::Double))
+}
+
+fn analyze_local_promotion(program: &hir::Program, function: &hir::Function) -> LocalPromotion {
+    enum Task {
+        Statement(StmtId),
+        Expression(ExprId),
+        Address(ExprId),
+    }
+
+    let mut promotion = LocalPromotion {
+        declared: Vec::new(),
+        address_taken: HashSet::new(),
+        computed_goto: false,
+        safe_table_uses: HashSet::new(),
+        other_global_uses: HashSet::new(),
+    };
+    let mut declared = HashSet::new();
+    for &local in &function.parameters {
+        if local_can_be_promoted(&program.types, &program.locals[local]) && declared.insert(local) {
+            promotion.declared.push(local);
+        }
+    }
+
+    let Some(body) = function.body else {
+        return promotion;
+    };
+    let mut statements = HashSet::new();
+    let mut expressions = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut tasks = vec![Task::Statement(body)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Statement(id) => {
+                if !statements.insert(id) {
+                    continue;
+                }
+                match &program.stmt(id).kind {
+                    StmtKind::Block(statements) => {
+                        for &statement in statements {
+                            tasks.push(Task::Statement(statement));
+                        }
+                    }
+                    StmtKind::Decl(declarations) => {
+                        for (local, initializer) in declarations {
+                            if local_can_be_promoted(&program.types, &program.locals[*local])
+                                && declared.insert(*local)
+                            {
+                                promotion.declared.push(*local);
+                            }
+                            if let Some(initializer) = initializer {
+                                for op in &initializer.ops {
+                                    match op {
+                                        InitOp::Store { value, .. }
+                                        | InitOp::Copy { value, .. } => {
+                                            tasks.push(Task::Expression(*value));
+                                        }
+                                        InitOp::Bytes { .. } => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::Expr(expression) => {
+                        tasks.push(Task::Expression(*expression));
+                    }
+                    StmtKind::ComputedGoto(expression) => {
+                        promotion.computed_goto = true;
+                        if let Some((global, index)) = label_table_dispatch(program, *expression) {
+                            promotion.safe_table_uses.insert(global);
+                            tasks.push(Task::Expression(index));
+                        } else {
+                            tasks.push(Task::Expression(*expression));
+                        }
+                    }
+                    StmtKind::If {
+                        condition,
+                        then_branch,
+                        else_branch,
+                    } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Statement(*then_branch));
+                        if let Some(else_branch) = else_branch {
+                            tasks.push(Task::Statement(*else_branch));
+                        }
+                    }
+                    StmtKind::While { condition, body } | StmtKind::DoWhile { body, condition } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::For {
+                        init,
+                        condition,
+                        step,
+                        body,
+                    } => {
+                        if let Some(init) = init {
+                            tasks.push(Task::Statement(*init));
+                        }
+                        if let Some(condition) = condition {
+                            tasks.push(Task::Expression(*condition));
+                        }
+                        if let Some(step) = step {
+                            tasks.push(Task::Expression(*step));
+                        }
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::Switch { value, body, .. } => {
+                        tasks.push(Task::Expression(*value));
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::Return(Some(value)) => {
+                        tasks.push(Task::Expression(*value));
+                    }
+                    StmtKind::Return(None)
+                    | StmtKind::Label(_)
+                    | StmtKind::Goto(_)
+                    | StmtKind::Break
+                    | StmtKind::Continue
+                    | StmtKind::Empty => {}
+                }
+            }
+            Task::Expression(id) => {
+                if !expressions.insert(id) {
+                    continue;
+                }
+                match &program.expr(id).kind {
+                    hir::ExprKind::Global(global) => {
+                        promotion.other_global_uses.insert(*global);
+                    }
+                    hir::ExprKind::Int(_)
+                    | hir::ExprKind::Float(_)
+                    | hir::ExprKind::Local(_)
+                    | hir::ExprKind::Function(_)
+                    | hir::ExprKind::String(_)
+                    | hir::ExprKind::LabelAddress(_) => {}
+                    hir::ExprKind::Decay(inner) | hir::ExprKind::AddressOf(inner) => {
+                        tasks.push(Task::Address(*inner));
+                    }
+                    hir::ExprKind::Deref(inner) | hir::ExprKind::Cast(inner) => {
+                        tasks.push(Task::Expression(*inner));
+                    }
+                    hir::ExprKind::Member { base, .. } => {
+                        tasks.push(Task::Expression(*base));
+                    }
+                    hir::ExprKind::Index { base, index } => {
+                        tasks.push(Task::Expression(*base));
+                        tasks.push(Task::Expression(*index));
+                    }
+                    hir::ExprKind::Call { callee, arguments } => {
+                        tasks.push(Task::Expression(*callee));
+                        for &argument in arguments {
+                            tasks.push(Task::Expression(argument));
+                        }
+                    }
+                    hir::ExprKind::Unary { operand, .. } => {
+                        tasks.push(Task::Expression(*operand));
+                    }
+                    hir::ExprKind::Binary { left, right, .. } => {
+                        tasks.push(Task::Expression(*left));
+                        tasks.push(Task::Expression(*right));
+                    }
+                    hir::ExprKind::Assign { target, value, .. } => {
+                        tasks.push(Task::Expression(*target));
+                        tasks.push(Task::Expression(*value));
+                    }
+                    hir::ExprKind::Conditional {
+                        condition,
+                        then_expr,
+                        else_expr,
+                    } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Expression(*then_expr));
+                        tasks.push(Task::Expression(*else_expr));
+                    }
+                    hir::ExprKind::Comma(expressions) => {
+                        for &expression in expressions {
+                            tasks.push(Task::Expression(expression));
+                        }
+                    }
+                    hir::ExprKind::IncDec { target, .. } => {
+                        tasks.push(Task::Expression(*target));
+                    }
+                    hir::ExprKind::VaStart { list }
+                    | hir::ExprKind::VaArg { list }
+                    | hir::ExprKind::VaEnd { list } => {
+                        tasks.push(Task::Expression(*list));
+                    }
+                    hir::ExprKind::VaCopy {
+                        destination,
+                        source,
+                    } => {
+                        tasks.push(Task::Expression(*destination));
+                        tasks.push(Task::Expression(*source));
+                    }
+                }
+            }
+            Task::Address(id) => {
+                if !addresses.insert(id) {
+                    continue;
+                }
+                match &program.expr(id).kind {
+                    hir::ExprKind::Local(local) => {
+                        promotion.address_taken.insert(*local);
+                    }
+                    hir::ExprKind::Member { base, .. } => {
+                        tasks.push(Task::Address(*base));
+                    }
+                    hir::ExprKind::Index { base, index } => {
+                        if matches!(
+                            program.types.kind(program.expr(*base).ty),
+                            TypeKind::Array(_, _)
+                        ) {
+                            tasks.push(Task::Address(*base));
+                        } else {
+                            tasks.push(Task::Expression(*base));
+                        }
+                        tasks.push(Task::Expression(*index));
+                    }
+                    hir::ExprKind::Decay(inner)
+                    | hir::ExprKind::AddressOf(inner)
+                    | hir::ExprKind::Cast(inner) => {
+                        tasks.push(Task::Address(*inner));
+                    }
+                    hir::ExprKind::Deref(inner) => {
+                        tasks.push(Task::Expression(*inner));
+                    }
+                    _ => tasks.push(Task::Expression(id)),
+                }
+            }
+        }
+    }
+    promotion
+}
+
+/// Finds internal static arrays of label addresses whose every reference in
+/// the program is a read-only computed-goto table. Any other reference could
+/// expose or mutate the table, so those tables keep the label-id path.
+fn readonly_label_tables(
+    program: &hir::Program,
+    promotions: &[Option<LocalPromotion>],
+) -> HashSet<GlobalId> {
+    let mut candidates = HashSet::new();
+    for (id, global) in program.globals.iter().enumerate() {
+        if !global.is_static || !global.defined {
+            continue;
+        }
+        let Some(init) = &global.init else {
+            continue;
+        };
+        if !init.relocations.is_empty() {
+            continue;
+        }
+        let TypeKind::Array(element, Some(length)) = program.types.kind(global.ty).clone() else {
+            continue;
+        };
+        if !program.types.is_pointer(element) || program.types.size_of(element) != Some(8) {
+            continue;
+        }
+        let Some(size) = length.checked_mul(8) else {
+            continue;
+        };
+        if init.bytes.len() < size {
+            continue;
+        }
+        candidates.insert(id);
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let mut escaped = HashSet::new();
+    for global in &program.globals {
+        let Some(init) = &global.init else {
+            continue;
+        };
+        for relocation in &init.relocations {
+            if let RelocTarget::Global(target) = &relocation.target {
+                if candidates.contains(target) {
+                    escaped.insert(*target);
+                }
+            }
+        }
+    }
+    let mut safe = HashSet::new();
+    for promotion in promotions.iter().flatten() {
+        for global in &promotion.safe_table_uses {
+            if candidates.contains(global) {
+                safe.insert(*global);
+            }
+        }
+        for global in &promotion.other_global_uses {
+            if candidates.contains(global) {
+                escaped.insert(*global);
+            }
+        }
+    }
+    safe.retain(|global| !escaped.contains(global));
+    safe
+}
+
+/// Converts a compile-time label-address table into branch targets for the
+/// current function. Returns `None` if an entry is not a label of this function.
+fn label_table_targets(
+    program: &hir::Program,
+    global_id: GlobalId,
+    label_targets: &[Block],
+    label_base: u64,
+) -> Option<Vec<Block>> {
+    const MAX_ENTRIES: usize = 65536;
+    let global = program.globals.get(global_id)?;
+    let init = global.init.as_ref()?;
+    if !init.relocations.is_empty() {
+        return None;
+    }
+    let TypeKind::Array(element, Some(length)) = program.types.kind(global.ty).clone() else {
+        return None;
+    };
+    if length == 0 || length > MAX_ENTRIES {
+        return None;
+    }
+    if !program.types.is_pointer(element) || program.types.size_of(element) != Some(8) {
+        return None;
+    }
+    let mut targets = Vec::with_capacity(length);
+    for index in 0..length {
+        let start = index.checked_mul(8)?;
+        let bytes = init.bytes.get(start..start.checked_add(8)?)?;
+        let raw = u64::from_le_bytes(bytes.try_into().ok()?);
+        let local = raw.checked_sub(label_base)?;
+        let target = *label_targets.get(usize::try_from(local).ok()?)?;
+        targets.push(target);
+    }
+    Some(targets)
+}
+
+#[derive(Clone, Copy)]
+enum LocalLocation {
+    Address(Value),
+    Variable(Variable),
+}
+
+#[derive(Clone, Copy)]
+struct ComputedGotoDispatch {
+    block: Block,
+    index: Variable,
+    trap: Block,
+}
+
+struct TableDispatch {
+    block: Block,
+    index: Variable,
+    targets: Vec<Block>,
+}
+
 struct Emitter<'a, 'b> {
     frontend: &'a Frontend,
     program: &'a hir::Program,
@@ -516,6 +989,10 @@ struct Emitter<'a, 'b> {
     builder: FunctionBuilder<'b>,
     mem_flags: MemFlagsData,
     slots: HashMap<LocalId, StackSlot>,
+    variables: HashMap<LocalId, Variable>,
+    computed_goto: Option<ComputedGotoDispatch>,
+    table_dispatches: HashMap<GlobalId, TableDispatch>,
+    generic_computed_goto_used: bool,
     current: Option<Block>,
     terminated: bool,
     break_targets: Vec<Block>,
@@ -606,6 +1083,20 @@ impl Emitter<'_, '_> {
     }
 
     fn local_addr(&mut self, local: LocalId) -> Result<Value, String> {
+        if self.variables.contains_key(&local) {
+            let data = self
+                .program
+                .locals
+                .get(local)
+                .ok_or_else(|| "missing local variable".to_string())?;
+            return Err(self.frontend.error(
+                data.offset,
+                format!(
+                    "internal error: promoted local {} had its address requested",
+                    data.name
+                ),
+            ));
+        }
         let storage = self
             .program
             .locals
@@ -619,6 +1110,89 @@ impl Emitter<'_, '_> {
                 let slot = self.slot_for(local)?;
                 let ptr = self.ptr_ty();
                 Ok(self.builder.ins().stack_addr(ptr, slot, 0))
+            }
+        }
+    }
+
+    fn define_variable(
+        &mut self,
+        variable: Variable,
+        ty: TypeId,
+        value: Value,
+    ) -> Result<(), String> {
+        let expected = self.ir_type(ty)?;
+        let actual = self.builder.func.dfg.value_type(value);
+        if actual != expected {
+            return Err(format!(
+                "internal type mismatch assigning {}: value is {actual:?}, expected {expected:?}",
+                self.program.types.type_name(ty)
+            ));
+        }
+        self.builder.def_var(variable, value);
+        Ok(())
+    }
+
+    fn storage_of(&mut self, expression: ExprId) -> Result<LocalLocation, String> {
+        if let hir::ExprKind::Local(local) = self.expr(expression).kind
+            && let Some(variable) = self.variables.get(&local).copied()
+        {
+            return Ok(LocalLocation::Variable(variable));
+        }
+        Ok(LocalLocation::Address(self.addr(expression)?))
+    }
+
+    fn load_location(&mut self, location: LocalLocation, ty: TypeId) -> Result<Value, String> {
+        match location {
+            LocalLocation::Address(address) => self.load_at(address, 0, ty),
+            LocalLocation::Variable(variable) => Ok(self.builder.use_var(variable)),
+        }
+    }
+
+    fn store_location(
+        &mut self,
+        location: LocalLocation,
+        ty: TypeId,
+        value: Value,
+    ) -> Result<(), String> {
+        match location {
+            LocalLocation::Address(address) => self.store_at(address, 0, ty, value),
+            LocalLocation::Variable(variable) => self.define_variable(variable, ty, value),
+        }
+    }
+
+    fn initialize_variable(
+        &mut self,
+        variable: Variable,
+        ty: TypeId,
+        initializer: &Initializer,
+    ) -> Result<(), String> {
+        match initializer.ops.as_slice() {
+            [] => {
+                let ir_ty = self.ir_type(ty)?;
+                let zero = self.zero_value(ir_ty);
+                self.define_variable(variable, ty, zero)
+            }
+            [
+                InitOp::Store {
+                    offset: 0,
+                    ty: store_ty,
+                    value,
+                },
+            ] if *store_ty == ty => {
+                let value = self.eval_scalar(*value)?;
+                self.define_variable(variable, ty, value)
+            }
+            _ => {
+                let size = self
+                    .program
+                    .types
+                    .size_of(ty)
+                    .ok_or_else(|| "initializer has an incomplete type".to_string())?;
+                let align = self.program.types.align_of(ty).max(1);
+                let (_, address) = self.temp_slot(size, align)?;
+                self.initializer(address, initializer)?;
+                let value = self.load_at(address, 0, ty)?;
+                self.define_variable(variable, ty, value)
             }
         }
     }
@@ -724,6 +1298,13 @@ impl Emitter<'_, '_> {
             StmtKind::Decl(declarations) => {
                 for (local, initializer) in declarations {
                     if self.program.locals[local].storage != LocalStorage::Stack {
+                        continue;
+                    }
+                    if let Some(variable) = self.variables.get(&local).copied() {
+                        if let Some(initializer) = initializer {
+                            let ty = self.program.locals[local].ty;
+                            self.initialize_variable(variable, ty, &initializer)?;
+                        }
                         continue;
                     }
                     if let Some(initializer) = initializer {
@@ -873,6 +1454,29 @@ impl Emitter<'_, '_> {
                 Ok(())
             }
             StmtKind::ComputedGoto(expression) => {
+                let table_dispatch = label_table_dispatch(self.program, expression).and_then(
+                    |(global, index_expression)| {
+                        if !self.program.types.is_integer(self.ty(index_expression)) {
+                            return None;
+                        }
+                        self.table_dispatches.get(&global).map(|dispatch| {
+                            (
+                                index_expression,
+                                dispatch.block,
+                                dispatch.index,
+                                dispatch.targets.len(),
+                            )
+                        })
+                    },
+                );
+                if let Some((index_expression, block, variable, length)) = table_dispatch {
+                    let index_ty = self.ty(index_expression);
+                    let index = self.eval_scalar(index_expression)?;
+                    let index = self.table_dispatch_index(index, index_ty, length)?;
+                    self.builder.def_var(variable, index);
+                    self.jump_to(block);
+                    return Ok(());
+                }
                 let expression_ty = self.ty(expression);
                 let target = self.eval_scalar(expression)?;
                 let target = self.convert_integer_to_i64(target, expression_ty, 0)?;
@@ -882,20 +1486,12 @@ impl Emitter<'_, '_> {
                     .iconst(types::I64, self.label_base as i64);
                 let target = self.builder.ins().isub(target, base);
                 let index = self.builder.ins().ireduce(types::I32, target);
-                let trap_block = self.new_block();
-                let targets = self
-                    .label_targets
-                    .iter()
-                    .map(|block| self.builder.func.dfg.block_call(*block, &[]))
-                    .collect::<Vec<_>>();
-                let default = self.builder.func.dfg.block_call(trap_block, &[]);
-                let data = JumpTableData::new(default, &targets);
-                let table = self.builder.create_jump_table(data);
-                self.builder.ins().br_table(index, table);
-                self.terminated = true;
-                self.switch_to(trap_block);
-                self.builder.ins().trap(TrapCode::unwrap_user(1));
-                self.terminated = true;
+                let dispatch = self.computed_goto.ok_or_else(|| {
+                    "internal error: computed goto without a dispatcher".to_string()
+                })?;
+                self.generic_computed_goto_used = true;
+                self.builder.def_var(dispatch.index, index);
+                self.jump_to(dispatch.block);
                 Ok(())
             }
             StmtKind::Break => {
@@ -969,28 +1565,34 @@ impl Emitter<'_, '_> {
         body: StmtId,
         end_block: Block,
     ) -> Result<(), String> {
+        let default_block = if let Some(default) = default {
+            *self
+                .labels
+                .get(default)
+                .ok_or_else(|| format!("missing default label block {default}"))?
+        } else {
+            end_block
+        };
+        let mut branches = Vec::with_capacity(cases.len());
         for (case_value, label) in cases {
             let target = *self
                 .labels
                 .get(label)
                 .ok_or_else(|| format!("missing case label block {label}"))?;
-            let next = self.new_block();
-            let condition = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, value, *case_value);
-            self.builder.ins().brif(condition, target, &[], next, &[]);
-            self.terminated = true;
-            self.switch_to(next);
+            branches.push((*case_value, target));
         }
-        if let Some(default) = default {
-            let target = *self
-                .labels
-                .get(default)
-                .ok_or_else(|| format!("missing default label block {default}"))?;
-            self.jump_to(target);
-        } else {
-            self.jump_to(end_block);
+        if !self.switch_jump_table(value, &branches, default_block) {
+            for (case_value, target) in &branches {
+                let next = self.new_block();
+                let condition = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, value, *case_value);
+                self.builder.ins().brif(condition, *target, &[], next, &[]);
+                self.terminated = true;
+                self.switch_to(next);
+            }
+            self.jump_to(default_block);
         }
         let body_block = self.new_block();
         self.switch_to(body_block);
@@ -1000,6 +1602,175 @@ impl Emitter<'_, '_> {
         self.jump_to(end_block);
         self.switch_to(end_block);
         Ok(())
+    }
+
+    fn finish_computed_goto(&mut self) -> Result<(), String> {
+        let Some(dispatch) = self.computed_goto else {
+            return Ok(());
+        };
+        let trap = dispatch.trap;
+        let mut table_dispatches = self
+            .table_dispatches
+            .iter()
+            .map(|(global, dispatch)| {
+                (
+                    *global,
+                    dispatch.block,
+                    dispatch.index,
+                    dispatch.targets.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        table_dispatches.sort_by_key(|(global, ..)| *global);
+        for (_, block, index_variable, targets) in table_dispatches {
+            self.switch_to(block);
+            if targets.is_empty() {
+                self.jump_to(trap);
+            } else {
+                let target_calls = targets
+                    .iter()
+                    .map(|target| self.builder.func.dfg.block_call(*target, &[]))
+                    .collect::<Vec<_>>();
+                let default = self.builder.func.dfg.block_call(trap, &[]);
+                let table = self
+                    .builder
+                    .create_jump_table(JumpTableData::new(default, &target_calls));
+                let index = self.builder.use_var(index_variable);
+                self.builder.ins().br_table(index, table);
+                self.terminated = true;
+            }
+        }
+        if self.generic_computed_goto_used {
+            self.switch_to(dispatch.block);
+            let targets = self.label_targets.clone();
+            if targets.is_empty() {
+                self.jump_to(trap);
+            } else {
+                let targets = targets
+                    .iter()
+                    .map(|block| self.builder.func.dfg.block_call(*block, &[]))
+                    .collect::<Vec<_>>();
+                let default = self.builder.func.dfg.block_call(trap, &[]);
+                let table = self
+                    .builder
+                    .create_jump_table(JumpTableData::new(default, &targets));
+                let index = self.builder.use_var(dispatch.index);
+                self.builder.ins().br_table(index, table);
+                self.terminated = true;
+            }
+        }
+        self.switch_to(trap);
+        self.builder.ins().trap(TrapCode::unwrap_user(1));
+        self.terminated = true;
+        Ok(())
+    }
+
+    fn table_dispatch_index(
+        &mut self,
+        value: Value,
+        from: TypeId,
+        length: usize,
+    ) -> Result<Value, String> {
+        let width = self
+            .program
+            .types
+            .integer_width(from)
+            .ok_or_else(|| "computed goto table index is not an integer".to_string())?;
+        if width > 32 {
+            let index = self.extend_to_i64(value, from, 0)?;
+            let in_range =
+                self.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThan, index, length as i64);
+            let valid = self.new_block();
+            let trap = self
+                .computed_goto
+                .ok_or_else(|| "missing computed goto trap block".to_string())?
+                .trap;
+            self.builder.ins().brif(in_range, valid, &[], trap, &[]);
+            self.terminated = true;
+            self.switch_to(valid);
+            Ok(self.builder.ins().ireduce(types::I32, index))
+        } else if width == 32 {
+            Ok(value)
+        } else if self.program.types.is_unsigned(from) {
+            Ok(self.builder.ins().uextend(types::I32, value))
+        } else {
+            Ok(self.builder.ins().sextend(types::I32, value))
+        }
+    }
+
+    fn switch_jump_table(
+        &mut self,
+        value: Value,
+        branches: &[(i64, Block)],
+        default: Block,
+    ) -> bool {
+        // A comparison chain is smaller for short or sparse switches.  Use a
+        // dense jump table when the range is no more than twice the number of
+        // cases, while bounding the table size for pathological inputs.
+        const MIN_CASES: usize = 4;
+        const MAX_SPAN: i128 = 1024;
+        if branches.len() < MIN_CASES {
+            return false;
+        }
+        let Some((minimum, _)) = branches
+            .iter()
+            .min_by_key(|(case_value, _)| *case_value)
+            .copied()
+        else {
+            return false;
+        };
+        let Some((maximum, _)) = branches
+            .iter()
+            .max_by_key(|(case_value, _)| *case_value)
+            .copied()
+        else {
+            return false;
+        };
+        let span = i128::from(maximum) - i128::from(minimum) + 1;
+        if span <= 0 || span > MAX_SPAN || span > branches.len() as i128 * 2 {
+            return false;
+        }
+
+        // Every jump-table edge needs its own BlockCall value list.  BlockCall
+        // handles share their argument list, and the SSA builder later appends
+        // block arguments to each edge independently.
+        let mut targets = Vec::with_capacity(span as usize);
+        for _ in 0..span {
+            targets.push(self.builder.func.dfg.block_call(default, &[]));
+        }
+        for (case_value, block) in branches {
+            let offset = (i128::from(*case_value) - i128::from(minimum)) as usize;
+            targets[offset] = self.builder.func.dfg.block_call(*block, &[]);
+        }
+        let default_call = self.builder.func.dfg.block_call(default, &[]);
+        let table = self
+            .builder
+            .create_jump_table(JumpTableData::new(default_call, &targets));
+        let index = if minimum == 0 {
+            value
+        } else {
+            let minimum = self.builder.ins().iconst(types::I64, minimum);
+            self.builder.ins().isub(value, minimum)
+        };
+        // `br_table` only accepts an I32 index.  Check the full 64-bit range
+        // before narrowing so a value with high bits set cannot wrap into a
+        // valid table entry.
+        let in_range = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, index, span as i64);
+        let in_range_block = self.new_block();
+        self.builder
+            .ins()
+            .brif(in_range, in_range_block, &[], default, &[]);
+        self.terminated = true;
+        self.switch_to(in_range_block);
+        let index = self.builder.ins().ireduce(types::I32, index);
+        self.builder.ins().br_table(index, table);
+        self.terminated = true;
+        true
     }
 
     // -----------------------------------------------------------------
@@ -1389,8 +2160,15 @@ impl Emitter<'_, '_> {
                     self.builder.ins().f64const(value)
                 }
             }
-            hir::ExprKind::Local(_)
-            | hir::ExprKind::Global(_)
+            hir::ExprKind::Local(local) => {
+                if let Some(variable) = self.variables.get(&local).copied() {
+                    self.builder.use_var(variable)
+                } else {
+                    let address = self.local_addr(local)?;
+                    self.load_at(address, 0, ty)?
+                }
+            }
+            hir::ExprKind::Global(_)
             | hir::ExprKind::String(_)
             | hir::ExprKind::Deref(_)
             | hir::ExprKind::Member { .. }
@@ -2319,14 +3097,14 @@ impl Emitter<'_, '_> {
         at: usize,
     ) -> Result<Value, String> {
         let target_ty = self.ty(target);
-        let destination = self.addr(target)?;
+        let destination = self.storage_of(target)?;
         let Some(op) = op else {
             let value = self.eval_scalar(value)?;
-            self.store_at(destination, 0, target_ty, value)?;
+            self.store_location(destination, target_ty, value)?;
             return Ok(value);
         };
         if self.program.types.is_pointer(target_ty) {
-            let old = self.load_at(destination, 0, target_ty)?;
+            let old = self.load_location(destination, target_ty)?;
             let right = self.eval_scalar(value)?;
             let scaled = self.scale_pointer_index(right, self.ty(value), target_ty)?;
             let new = if op == BinaryOp::Add {
@@ -2334,10 +3112,10 @@ impl Emitter<'_, '_> {
             } else {
                 self.builder.ins().isub(old, scaled)
             };
-            self.store_at(destination, 0, target_ty, new)?;
+            self.store_location(destination, target_ty, new)?;
             return Ok(new);
         }
-        let old = self.load_at(destination, 0, target_ty)?;
+        let old = self.load_location(destination, target_ty)?;
         let old = self.convert_scalar(old, target_ty, op_ty, at)?;
         let right_ty = self.ty(value);
         let right = self.eval_scalar(value)?;
@@ -2403,7 +3181,7 @@ impl Emitter<'_, '_> {
             }
         };
         let result = self.convert_scalar(result, op_ty, target_ty, at)?;
-        self.store_at(destination, 0, target_ty, result)?;
+        self.store_location(destination, target_ty, result)?;
         Ok(result)
     }
 
@@ -2415,8 +3193,8 @@ impl Emitter<'_, '_> {
         at: usize,
     ) -> Result<Value, String> {
         let target_ty = self.ty(target);
-        let destination = self.addr(target)?;
-        let old = self.load_at(destination, 0, target_ty)?;
+        let destination = self.storage_of(target)?;
+        let old = self.load_location(destination, target_ty)?;
         let new = match self.program.types.kind(target_ty).clone() {
             TypeKind::Pointer(_) => {
                 let size = self
@@ -2456,7 +3234,7 @@ impl Emitter<'_, '_> {
             TypeKind::Bool => self.builder.ins().iconst(types::I8, i64::from(delta > 0)),
             _ => self.builder.ins().iadd_imm_s(old, i64::from(delta)),
         };
-        self.store_at(destination, 0, target_ty, new)?;
+        self.store_location(destination, target_ty, new)?;
         let _ = at;
         Ok(if prefix { new } else { old })
     }
@@ -2474,7 +3252,16 @@ impl Emitter<'_, '_> {
                 .frontend
                 .error(callee_expr.offset, "called object is not callable"));
         };
-        let target = self.eval_scalar(callee)?;
+        let direct_function = self.direct_function_id(callee);
+        // Keep the existing evaluation order for function pointers and other
+        // indirect callees: the callee expression is evaluated before the
+        // arguments.  A direct function designator is a pure address and can
+        // be turned into a direct call once the ABI plan is known.
+        let mut target = if direct_function.is_none() {
+            Some(self.eval_scalar(callee)?)
+        } else {
+            None
+        };
         let argument_types: Vec<TypeId> = arguments
             .iter()
             .map(|argument| self.ty(*argument))
@@ -2490,7 +3277,7 @@ impl Emitter<'_, '_> {
                 ));
             }
         }
-        let direct_name = self.direct_function_name(callee);
+        let direct_name = direct_function.map(|id| self.program.functions[id].name.clone());
         let plan = self.abi.call_plan(
             self.module,
             &self.program.types,
@@ -2498,6 +3285,18 @@ impl Emitter<'_, '_> {
             &argument_types,
             direct_name.as_deref(),
         )?;
+        let direct_function = direct_function.filter(|function_id| {
+            let eligible = !function_type.variadic
+                && plan.variadic_call.is_none()
+                && plan.hidden_arguments.is_empty()
+                && self
+                    .module
+                    .declarations()
+                    .get_function_decl(self.functions[*function_id])
+                    .signature
+                    == plan.signature;
+            eligible
+        });
         let abi::CallPlan {
             signature: raw_signature,
             arguments: argument_plans,
@@ -2512,6 +3311,9 @@ impl Emitter<'_, '_> {
                 argument_plans.len(),
                 arguments.len()
             ));
+        }
+        if direct_function.is_none() && target.is_none() {
+            target = Some(self.eval_scalar(callee)?);
         }
         let result_address = if let Some(size) = result_plan.aggregate_size() {
             let align = self.program.types.align_of(function_type.result).max(1);
@@ -2613,13 +3415,26 @@ impl Emitter<'_, '_> {
                 values.len()
             ));
         }
-        let call = match variadic_call {
-            Some(VariadicCallPlan::SystemV { vector_registers }) => {
-                self.emit_systemv_variadic_call(raw_signature, &values, target, vector_registers)?
-            }
-            None => {
-                let signature = self.builder.func.import_signature(raw_signature);
-                self.builder.ins().call_indirect(signature, target, &values)
+        let call = if let Some(function_id) = direct_function {
+            let function_id = self.functions[function_id];
+            let callee = self
+                .module
+                .declare_func_in_func(function_id, self.builder.func);
+            // A direct call can use a PC-relative relocation even when the
+            // target is imported or preemptible (ELF PLT32 / COFF REL32).
+            // Function-address references keep Cranelift's conservative
+            // distance so their semantics stay unchanged.
+            self.builder.func.dfg.ext_funcs[callee].colocated = true;
+            self.builder.ins().call(callee, &values)
+        } else {
+            let target = target.ok_or_else(|| "call is missing its target".to_string())?;
+            match variadic_call {
+                Some(VariadicCallPlan::SystemV { vector_registers }) => self
+                    .emit_systemv_variadic_call(raw_signature, &values, target, vector_registers)?,
+                None => {
+                    let signature = self.builder.func.import_signature(raw_signature);
+                    self.builder.ins().call_indirect(signature, target, &values)
+                }
             }
         };
         match result_plan {
@@ -2705,15 +3520,13 @@ impl Emitter<'_, '_> {
         Ok(call)
     }
 
-    fn direct_function_name(&self, expression: ExprId) -> Option<String> {
+    fn direct_function_id(&self, expression: ExprId) -> Option<FunctionId> {
         let node = self.expr(expression);
-        let inner = match node.kind {
-            hir::ExprKind::Decay(inner) | hir::ExprKind::Cast(inner) => inner,
-            _ => return None,
-        };
-        let inner = self.expr(inner);
-        match inner.kind {
-            hir::ExprKind::Function(id) => Some(self.program.functions[id].name.clone()),
+        match node.kind {
+            hir::ExprKind::Function(id) => Some(id),
+            hir::ExprKind::Decay(inner) | hir::ExprKind::Cast(inner) => {
+                self.direct_function_id(inner)
+            }
             _ => None,
         }
     }
@@ -2952,6 +3765,90 @@ int main(void) { return puts("hello from rcc"); }
                 .any(|symbol| symbol.name().ok() == Some("puts"))
         );
         assert!(file.section_by_name(".eh_frame").is_some());
+    }
+
+    #[test]
+    fn emits_elf_objects_with_dense_and_sparse_switches() {
+        let object = compile_linux(
+            r#"
+int dense(int value) {
+    switch (value) {
+    case -2: return 1;
+    case -1: return 2;
+    case 0: return 3;
+    case 1: return 4;
+    case 2: return 5;
+    default: return -1;
+    }
+}
+
+int sparse(int value) {
+    switch (value) {
+    case 1: return 1;
+    case 1000: return 2;
+    case 1000000: return 3;
+    default: return -1;
+    }
+}
+
+int wide(long long value) {
+    switch (value) {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 3;
+    case 3: return 4;
+    default: return 0;
+    }
+}
+"#,
+        );
+        let file = object::File::parse(&*object).unwrap();
+        assert_eq!(file.format(), BinaryFormat::Elf);
+        assert_eq!(file.architecture(), Architecture::X86_64);
+        for name in ["dense", "sparse", "wide"] {
+            assert!(file.symbol_by_name(name).is_some(), "missing {name}");
+        }
+        assert!(file.section_by_name(".eh_frame").is_some());
+    }
+
+    #[test]
+    fn emits_elf_objects_with_direct_label_table_dispatch() {
+        let object = compile_linux(
+            r#"
+int dispatch(int index) {
+    static const void *const table[] = { &&first, &&second, &&third };
+    goto *table[index];
+first: return 10;
+second: return 20;
+third: return 30;
+}
+
+int call_dispatch(int index) { return dispatch(index); }
+"#,
+        );
+        let file = object::File::parse(&*object).unwrap();
+        assert_eq!(file.format(), BinaryFormat::Elf);
+        assert!(file.symbol_by_name("dispatch").is_some());
+        let table = file
+            .symbols()
+            .find(|symbol| {
+                symbol
+                    .name()
+                    .ok()
+                    .is_some_and(|name| name.contains("__rcc_static_dispatch_table"))
+            })
+            .expect("the static label table should be emitted");
+        for section in file.sections() {
+            for (_, relocation) in section.relocations() {
+                if let object::RelocationTarget::Symbol(target) = relocation.target() {
+                    assert_ne!(
+                        target,
+                        table.index(),
+                        "direct dispatch must not load the label table"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

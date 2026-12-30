@@ -1004,6 +1004,183 @@ int main(void) {
 }
 
 #[test]
+fn lowers_constant_label_tables_and_preserves_shared_table_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("label-table.c");
+    let executable = dir.path().join("label-table.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdio.h>
+
+static int dispatch(int index) {
+    static const void *const table[] = { &&first, &&second, &&third, &&fourth };
+    goto *table[index];
+first: return 10;
+second: return 20;
+third: return 30;
+fourth: return 40;
+}
+
+static int dispatch_wide(long long index) {
+    static const void *const table[] = { &&left, &&right };
+    goto *table[index];
+left: return 1;
+right: return 2;
+}
+
+static int dispatch_through_value(int index) {
+    static const void *const table[] = { &&left, &&right };
+    void *target = table[index];
+    goto *target;
+left: return 3;
+right: return 4;
+}
+
+static int dispatch_mutable_table(int index) {
+    static void *table[] = { &&left, &&right };
+    table[0] = &&right;
+    goto *table[index];
+left: return 5;
+right: return 6;
+}
+
+int main(void) {
+    int ok = 1;
+    for (int index = 0; index < 4; index++) {
+        if (dispatch(index) != 10 + index * 10)
+            ok = 0;
+    }
+    if (dispatch_wide(0) != 1 || dispatch_wide(1) != 2)
+        ok = 0;
+    if (dispatch_through_value(0) != 3 || dispatch_through_value(1) != 4)
+        ok = 0;
+    if (dispatch_mutable_table(0) != 6 || dispatch_mutable_table(1) != 6)
+        ok = 0;
+    printf("table ok=%d\n", ok);
+    return !ok;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"table ok=1\r\n");
+}
+
+#[test]
+fn lowers_dense_switch_tables_and_fallthrough_correctly() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.c");
+    let executable = dir.path().join("switch.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdio.h>
+
+static void check(int condition, int *ok) {
+    if (!condition)
+        *ok = 0;
+}
+
+static int dense(int value) {
+    switch (value) {
+    case 0: return 10;
+    case 1: return 11;
+    case 2: return 12;
+    case 3: return 13;
+    case 4: return 14;
+    case 5: return 15;
+    default: return -1;
+    }
+}
+
+static int gaps(int value) {
+    switch (value) {
+    case -2: return 20;
+    case -1: return 21;
+    case 0: return 22;
+    case 2: return 24;
+    case 3: return 25;
+    default: return -2;
+    }
+}
+
+static int sparse(int value) {
+    switch (value) {
+    case 1: return 1;
+    case 1000: return 2;
+    case 1000000: return 3;
+    default: return 4;
+    }
+}
+
+static int wide(long long value) {
+    switch (value) {
+    case 0: return 30;
+    case 1: return 31;
+    case 2: return 32;
+    case 3: return 33;
+    case 4: return 34;
+    default: return -3;
+    }
+}
+
+static int fallthrough(int value) {
+    int result = 0;
+    switch (value) {
+    case 0: result += 1;
+    case 1: result += 2;
+    case 2: result += 4; break;
+    case 3: result += 8; break;
+    case 8: result += 16; break;
+    case 9: result += 32; break;
+    default: result = 100;
+    }
+    return result;
+}
+
+int main(void) {
+    int ok = 1;
+    check(dense(0) == 10, &ok);
+    check(dense(5) == 15, &ok);
+    check(dense(6) == -1, &ok);
+    check(dense(-1) == -1, &ok);
+    check(gaps(-2) == 20, &ok);
+    check(gaps(-1) == 21, &ok);
+    check(gaps(1) == -2, &ok);
+    check(gaps(3) == 25, &ok);
+    check(gaps(4) == -2, &ok);
+    check(sparse(1) == 1, &ok);
+    check(sparse(1000) == 2, &ok);
+    check(sparse(1000000) == 3, &ok);
+    check(sparse(2) == 4, &ok);
+    check(wide(0) == 30, &ok);
+    check(wide(4) == 34, &ok);
+    check(wide(0x100000002LL) == -3, &ok);
+    check(wide(-0x100000000LL) == -3, &ok);
+    check(fallthrough(0) == 7, &ok);
+    check(fallthrough(1) == 6, &ok);
+    check(fallthrough(2) == 4, &ok);
+    check(fallthrough(3) == 8, &ok);
+    check(fallthrough(8) == 16, &ok);
+    check(fallthrough(9) == 32, &ok);
+    check(fallthrough(4) == 100, &ok);
+    check(fallthrough(-1) == 100, &ok);
+    printf("switch ok=%d\n", ok);
+    return !ok;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"switch ok=1\r\n");
+}
+
+#[test]
 fn longjmp_unwinds_real_stack_frames() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("setjmp-frames.c");

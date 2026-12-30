@@ -63,6 +63,10 @@ src/
   （COFF、`.pdata`/`.xdata`）和 System V x64（ELF、`.eh_frame`、变参 `%al`、
   `va_list` 寄存器保存区）。驱动层不依赖 Cranelift 的具体 API，后续可以替换或
   增加 LLVM、自研机器码等后端。
+  当前通用代码生成优化包括：已知非变参函数的直接调用（导入函数使用
+  PC-relative 重定位）、密集 `switch` 的跳转表、非取地址标量局部变量的
+  SSA/寄存器化，以及 computed goto 的共享分派块和只读静态 label 地址表的
+  按索引直接分派。
 - **driver**：解析 GCC 风格选项，支持多源文件、编译/预处理/仅语法检查、目标文件
   与已有 `.obj`/`.lib`（Windows）或 `.o`/`.a`（Linux）混合链接。
 
@@ -240,6 +244,8 @@ rcc hello.o -o hello
   会报告首个错误及源文件行列。
 - `#pragma pack` 等打包布局不生效（按自然对齐布局）；`#line` 不影响诊断位置；
   预处理对 `#include MACRO` 只支持简单对象宏展开。
+- `volatile` 限定符尚未建模：访问不保证保留强制重读/写的语义；非取地址的
+  `volatile` 标量局部变量也会参与 SSA 提升。
 - `-g` 只接受不生成 DWARF/CodeView 调试信息；`-S` 输出是平台反汇编器的清单，
   不是可重新汇编的 GCC 汇编文本。
 - Apple AArch64（macOS arm64）只有目标数据模型常量，ABI/平台/unwind 尚未实现。
