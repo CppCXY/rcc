@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::platform::{AbiKind, Architecture, Endianness, TargetSpec};
+use crate::platform::{AbiKind, Architecture, Endianness, LongDoubleFormat, TargetSpec};
 
 /// The GCC version rcc presents to source code. Keep this in sync with the
 /// `__GNUC__` family below.
@@ -279,6 +279,7 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
     }
 
     limits(&mut output, target, max_int_bytes);
+    floating_limits(&mut output, target);
     // rcc models compiler va_list state as a pointer-sized object. The ABI
     // backend materializes the actual register-save/stack state behind it, so
     // system headers can spell GCC's builtin type directly.
@@ -397,6 +398,165 @@ fn limits(output: &mut String, target: &TargetSpec, max_int_bytes: u8) {
     }
 }
 
+/// GCC's `float.h` is written in terms of these predefined macros.  They are
+/// compiler facts (not header compatibility macros), so they live with the
+/// simulated GCC environment rather than in a platform module.
+fn floating_limits(output: &mut String, target: &TargetSpec) {
+    text(output, "__FLT_RADIX__", "2");
+    text(output, "__FLT_EVAL_METHOD__", "0");
+    text(output, "__FLT_EVAL_METHOD_TS_18661_3__", "0");
+
+    number(output, "__FLT_MANT_DIG__", 24);
+    number(output, "__FLT_DIG__", 6);
+    text(output, "__FLT_MIN_EXP__", "(-125)");
+    text(output, "__FLT_MIN_10_EXP__", "(-37)");
+    number(output, "__FLT_MAX_EXP__", 128);
+    number(output, "__FLT_MAX_10_EXP__", 38);
+    text(
+        output,
+        "__FLT_MAX__",
+        "3.40282346638528859811704183484516925e+38F",
+    );
+    text(
+        output,
+        "__FLT_MIN__",
+        "1.17549435082228750796873653722224568e-38F",
+    );
+    text(
+        output,
+        "__FLT_EPSILON__",
+        "1.19209289550781250000000000000000000e-7F",
+    );
+    text(
+        output,
+        "__FLT_DENORM_MIN__",
+        "1.40129846432481707092372958328991613e-45F",
+    );
+    number(output, "__FLT_DECIMAL_DIG__", 9);
+    number(output, "__FLT_HAS_DENORM__", 1);
+    number(output, "__FLT_HAS_INFINITY__", 1);
+    number(output, "__FLT_HAS_QUIET_NAN__", 1);
+    number(output, "__FLT_IS_IEC_60559__", 1);
+    text(
+        output,
+        "__FLT_NORM_MAX__",
+        "3.40282346638528859811704183484516925e+38F",
+    );
+
+    number(output, "__DBL_MANT_DIG__", 53);
+    number(output, "__DBL_DIG__", 15);
+    text(output, "__DBL_MIN_EXP__", "(-1021)");
+    text(output, "__DBL_MIN_10_EXP__", "(-307)");
+    number(output, "__DBL_MAX_EXP__", 1024);
+    number(output, "__DBL_MAX_10_EXP__", 308);
+    text(
+        output,
+        "__DBL_MAX__",
+        "1.79769313486231570814527423731704357e+308",
+    );
+    text(
+        output,
+        "__DBL_MIN__",
+        "2.22507385850720138309023271733240406e-308",
+    );
+    text(
+        output,
+        "__DBL_EPSILON__",
+        "2.22044604925031308084726333618164062e-16",
+    );
+    text(
+        output,
+        "__DBL_DENORM_MIN__",
+        "4.94065645841246544176568792868221372e-324",
+    );
+    number(output, "__DBL_DECIMAL_DIG__", 17);
+    number(output, "__DBL_HAS_DENORM__", 1);
+    number(output, "__DBL_HAS_INFINITY__", 1);
+    number(output, "__DBL_HAS_QUIET_NAN__", 1);
+    number(output, "__DBL_IS_IEC_60559__", 1);
+    text(
+        output,
+        "__DBL_NORM_MAX__",
+        "1.79769313486231570814527423731704357e+308",
+    );
+
+    match target.long_double_format {
+        LongDoubleFormat::Double => {
+            number(output, "__LDBL_MANT_DIG__", 53);
+            number(output, "__LDBL_DIG__", 15);
+            text(output, "__LDBL_MIN_EXP__", "(-1021)");
+            text(output, "__LDBL_MIN_10_EXP__", "(-307)");
+            number(output, "__LDBL_MAX_EXP__", 1024);
+            number(output, "__LDBL_MAX_10_EXP__", 308);
+            text(
+                output,
+                "__LDBL_MAX__",
+                "1.79769313486231570814527423731704357e+308L",
+            );
+            text(
+                output,
+                "__LDBL_MIN__",
+                "2.22507385850720138309023271733240406e-308L",
+            );
+            text(
+                output,
+                "__LDBL_EPSILON__",
+                "2.22044604925031308084726333618164062e-16L",
+            );
+            text(
+                output,
+                "__LDBL_DENORM_MIN__",
+                "4.94065645841246544176568792868221372e-324L",
+            );
+            number(output, "__LDBL_DECIMAL_DIG__", 17);
+            number(output, "__DECIMAL_DIG__", 17);
+        }
+        LongDoubleFormat::X87Extended => {
+            number(output, "__LDBL_MANT_DIG__", 64);
+            number(output, "__LDBL_DIG__", 18);
+            text(output, "__LDBL_MIN_EXP__", "(-16381)");
+            text(output, "__LDBL_MIN_10_EXP__", "(-4931)");
+            number(output, "__LDBL_MAX_EXP__", 16384);
+            number(output, "__LDBL_MAX_10_EXP__", 4932);
+            text(
+                output,
+                "__LDBL_MAX__",
+                "1.18973149535723176502126385303097021e+4932L",
+            );
+            text(
+                output,
+                "__LDBL_MIN__",
+                "3.36210314311209350626267781732175260e-4932L",
+            );
+            text(
+                output,
+                "__LDBL_EPSILON__",
+                "1.08420217248550443400745280086994171e-19L",
+            );
+            text(
+                output,
+                "__LDBL_DENORM_MIN__",
+                "3.64519953188247460252840593361941982e-4951L",
+            );
+            number(output, "__LDBL_DECIMAL_DIG__", 21);
+            number(output, "__DECIMAL_DIG__", 21);
+        }
+    }
+    number(output, "__LDBL_HAS_DENORM__", 1);
+    number(output, "__LDBL_HAS_INFINITY__", 1);
+    number(output, "__LDBL_HAS_QUIET_NAN__", 1);
+    number(output, "__LDBL_IS_IEC_60559__", 1);
+    text(
+        output,
+        "__LDBL_NORM_MAX__",
+        if target.long_double_format == LongDoubleFormat::Double {
+            "1.79769313486231570814527423731704357e+308L"
+        } else {
+            "1.18973149535723176502126385303097021e+4932L"
+        },
+    );
+}
+
 fn integer_widths() -> [(u8, &'static str); 4] {
     [(1, "8"), (2, "16"), (4, "32"), (8, "64")]
 }
@@ -467,5 +627,16 @@ mod tests {
         assert!(macos.contains("#define __builtin_va_list char *\n"));
         assert!(macos.contains("#define __aarch64__ 1\n"));
         assert!(macos.contains("#define __LP64__ 1\n"));
+    }
+
+    #[test]
+    fn floating_limits_follow_the_long_double_format() {
+        let linux = predefined_macros(&crate::platform::TargetSpec::LINUX_X64_GNU, "c17");
+        assert!(linux.contains("#define __DBL_MANT_DIG__ 53\n"));
+        assert!(linux.contains("#define __LDBL_MANT_DIG__ 64\n"));
+        assert!(linux.contains("#define __DECIMAL_DIG__ 21\n"));
+        let windows = predefined_macros(&crate::platform::TargetSpec::WINDOWS_X64_MSVC, "c17");
+        assert!(windows.contains("#define __LDBL_MANT_DIG__ 53\n"));
+        assert!(windows.contains("#define __DECIMAL_DIG__ 17\n"));
     }
 }

@@ -948,6 +948,31 @@ impl Lowerer<'_> {
             return self.va_start_call(&arguments, node);
         }
         let callee = self.expression(&callee_node)?;
+        self.lower_call(callee, &callee_node, &arguments, node)
+    }
+
+    /// Lower a call whose callee was written as a bare name.  The parser
+    /// sometimes reads `stat(path, &buffer)` as a declaration when `stat` is
+    /// also a struct tag; the statement lowerer recovers that shape and calls
+    /// this entry point.
+    pub(super) fn lower_call_by_name(
+        &mut self,
+        name: &str,
+        name_node: &CppSyntaxNode,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let callee = self.resolve_identifier(name, name_node)?;
+        self.lower_call(callee, name_node, arguments, node)
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: ExprId,
+        callee_node: &CppSyntaxNode,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
         let callee = self.rvalue(callee);
         let callee_ty = self.ty_of(callee);
         let TypeKind::Pointer(pointee) = self.program.types.kind(callee_ty).clone() else {

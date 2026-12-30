@@ -1,8 +1,8 @@
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use super::{
-    Lowerer, Scope, StmtKind, SwitchContext, Tok, child, children, direct_tokens, is_kind, offset,
-    single_child,
+    Lowerer, Scope, StmtKind, SwitchContext, Tok, child, children, direct_tokens, identifier,
+    is_kind, is_trivia, offset, single_child,
 };
 use crate::ir::types::TypeKind;
 use crate::ir::{ExprId, Initializer, Local, LocalStorage, StmtId};
@@ -12,7 +12,13 @@ impl Lowerer<'_> {
         let at = offset(node);
         match node.kind() {
             CppKind::Syntax(K::CompoundStat) => self.compound_statement(node),
-            CppKind::Syntax(K::Declaration) => self.local_declaration(node),
+            CppKind::Syntax(K::Declaration) => {
+                if let Some(call) = self.misparsed_call_declaration(node) {
+                    let expression = call?;
+                    return Ok(self.add_stmt(StmtKind::Expr(expression), at));
+                }
+                self.local_declaration(node)
+            }
             CppKind::Syntax(K::TypedefDecl) => {
                 self.typedef_declaration(node)?;
                 Ok(self.add_stmt(StmtKind::Empty, at))
@@ -237,6 +243,62 @@ impl Lowerer<'_> {
             declarations.push((local, lowered));
         }
         Ok(self.add_stmt(StmtKind::Decl(declarations), at))
+    }
+
+    /// The C/C++ grammar cannot tell a function-style call from a
+    /// direct-initialized declaration when the callee is also a known type
+    /// name.  In C, a declaration such as
+    ///
+    /// ```c
+    /// struct stat { ... };
+    /// int stat(const char *, struct stat *);
+    /// stat(path, &buffer);
+    /// ```
+    ///
+    /// has no variable name in its init-declarator: the parser produced a
+    /// `Declaration` whose declarator is just an `Initializer` containing an
+    /// argument list.  Such a node can only be a call in C.  Recognize that
+    /// exact shape here before the ordinary type-name lookup reports the
+    /// misleading "unknown type name stat" error.
+    fn misparsed_call_declaration(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Option<Result<ExprId, String>> {
+        let specs = child(node, K::DeclSpecifierSeq)?;
+        if direct_tokens(&specs).any(|token| !is_trivia(&token)) {
+            return None;
+        }
+        let mut specifiers = specs.children();
+        let named = specifiers.next()?;
+        if specifiers.next().is_some() || !is_kind(&named, K::NamedType) {
+            return None;
+        }
+        let name = identifier(&named)?;
+
+        let mut initializers = children(node, K::InitDeclarator);
+        let init = initializers.next()?;
+        if initializers.next().is_some() {
+            return None;
+        }
+        let declarator = child(&init, K::Declarator)?;
+        if direct_tokens(&declarator).any(|token| !is_trivia(&token)) {
+            return None;
+        }
+        let mut declarator_children = declarator.children();
+        let initializer = declarator_children.next()?;
+        if declarator_children.next().is_some() || !is_kind(&initializer, K::Initializer) {
+            return None;
+        }
+        if direct_tokens(&initializer).any(|token| !is_trivia(&token)) {
+            return None;
+        }
+        let mut initializer_children = initializer.children();
+        let argument_list = initializer_children.next()?;
+        if initializer_children.next().is_some() || !is_kind(&argument_list, K::ArgumentList) {
+            return None;
+        }
+        let arguments: Vec<_> = argument_list.children().collect();
+        Some(self.lower_call_by_name(&name, &named, &arguments, node))
     }
 
     fn if_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {

@@ -19,6 +19,28 @@ pub(super) struct WindowsX64Abi;
 
 pub(super) static WINDOWS_X64: WindowsX64Abi = WindowsX64Abi;
 
+impl WindowsX64Abi {
+    fn value_plan(&self, types: &TypeTable, ty: TypeId) -> Result<ValuePlan, String> {
+        if types.is_record(ty) {
+            let size = types
+                .size_of(ty)
+                .ok_or_else(|| format!("record {} has an incomplete type", types.type_name(ty)))?;
+            if matches!(size, 1 | 2 | 4 | 8) {
+                return Ok(ValuePlan::Direct {
+                    size,
+                    parts: vec![ValuePart {
+                        offset: 0,
+                        size,
+                        ir_type: integer_type_of_size(size)?,
+                    }],
+                });
+            }
+            return Ok(ValuePlan::Indirect { size });
+        }
+        Ok(ValuePlan::Scalar)
+    }
+}
+
 fn append_result(
     module: &ObjectModule,
     types: &TypeTable,
@@ -45,6 +67,9 @@ fn append_result(
                 .returns
                 .push(AbiParam::new(module.target_config().pointer_type()));
             Ok(())
+        }
+        ValuePlan::Stack { .. } => {
+            Err("Windows x64 results cannot be returned on the stack".into())
         }
     }
 }
@@ -82,25 +107,6 @@ impl Abi for WindowsX64Abi {
         })
     }
 
-    fn value_plan(&self, types: &TypeTable, ty: TypeId) -> Result<ValuePlan, String> {
-        if types.is_record(ty) {
-            let size = types
-                .size_of(ty)
-                .ok_or_else(|| format!("record {} has an incomplete type", types.type_name(ty)))?;
-            if matches!(size, 1 | 2 | 4 | 8) {
-                return Ok(ValuePlan::Direct {
-                    size,
-                    parts: vec![ValuePart {
-                        offset: 0,
-                        ir_type: integer_type_of_size(size)?,
-                    }],
-                });
-            }
-            return Ok(ValuePlan::Indirect { size });
-        }
-        Ok(ValuePlan::Scalar)
-    }
-
     fn function_plan(
         &self,
         module: &ObjectModule,
@@ -132,6 +138,9 @@ impl Abi for WindowsX64Abi {
                 ValuePlan::Indirect { .. } => signature
                     .params
                     .push(AbiParam::new(module.target_config().pointer_type())),
+                ValuePlan::Stack { .. } => {
+                    return Err("Windows x64 ABI does not use stack aggregate parameters".into());
+                }
             }
             parameters.push(plan);
         }
@@ -153,7 +162,7 @@ impl Abi for WindowsX64Abi {
                     displacement: 16 + position * 8,
                 })
                 .collect();
-            variadic = Some(VariadicProloguePlan {
+            variadic = Some(VariadicProloguePlan::WindowsX64 {
                 spills,
                 va_list_displacement: 16 + named_slots * 8,
             });
@@ -211,6 +220,11 @@ impl Abi for WindowsX64Abi {
                     ValuePlan::Indirect { .. } => signature
                         .params
                         .push(AbiParam::new(module.target_config().pointer_type())),
+                    ValuePlan::Stack { .. } => {
+                        return Err(
+                            "Windows x64 ABI does not use stack aggregate parameters".into()
+                        );
+                    }
                 }
                 arguments.push(CallArgumentPlan {
                     value,
@@ -246,6 +260,7 @@ impl Abi for WindowsX64Abi {
             result,
             sret,
             hidden_arguments,
+            variadic_call: None,
         })
     }
 
@@ -290,9 +305,17 @@ impl Abi for WindowsX64Abi {
         variadic: &VariadicProloguePlan,
         pointer_ty: ir::Type,
         destination: Value,
+        _save_area: Option<Value>,
     ) -> Result<(), String> {
+        let VariadicProloguePlan::WindowsX64 {
+            spills: _,
+            va_list_displacement,
+        } = variadic
+        else {
+            return Err("Windows x64 ABI received a non-Windows variadic plan".into());
+        };
         let frame = builder.ins().get_frame_pointer(pointer_ty);
-        let displacement = i64::try_from(variadic.va_list_displacement)
+        let displacement = i64::try_from(*va_list_displacement)
             .map_err(|_| "variadic argument area is too large".to_string())?;
         let displacement = builder.ins().iconst(pointer_ty, displacement);
         let first_unnamed = builder.ins().iadd(frame, displacement);

@@ -80,6 +80,23 @@ fn primitive(ty: TypeKind) -> TypeKind {
 }
 
 pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<TypeId> {
+    // glibc's headers (and GNU source generally) spell the TS 18661-3
+    // floating types directly when they see GCC 7 or newer.  Map the
+    // representations rcc understands onto its existing float types.  The
+    // x87 `long double` code generator is still separate; declarations of
+    // `_Float128` functions therefore stay parseable without pretending that
+    // values of that type can be evaluated.
+    if words.len() == 1 {
+        let mapped = match words[0].as_str() {
+            "_Float32" => Some(TypeKind::Float),
+            "_Float64" | "_Float32x" => Some(TypeKind::Double),
+            "_Float64x" | "_Float128" | "__float128" | "__float80" => Some(TypeKind::LongDouble),
+            _ => None,
+        };
+        if let Some(kind) = mapped {
+            return Some(types.primitive(kind));
+        }
+    }
     let count = |word: &str| {
         words
             .iter()
@@ -671,5 +688,24 @@ mod tests {
             parse_int_literal("0xffffffffffffffff", &linux).unwrap().1,
             TypeKind::ULong
         );
+    }
+
+    #[test]
+    fn gnu_floating_type_spellings_map_to_existing_representations() {
+        for (spelling, expected) in [
+            ("_Float32", TypeKind::Float),
+            ("_Float64", TypeKind::Double),
+            ("_Float32x", TypeKind::Double),
+            ("_Float64x", TypeKind::LongDouble),
+            ("_Float128", TypeKind::LongDouble),
+            ("__float128", TypeKind::LongDouble),
+            ("__float80", TypeKind::LongDouble),
+        ] {
+            let mut types = TypeTable::new(TargetSpec::LINUX_X64_GNU.data_model());
+            let ty = builtin_type(&mut types, &[spelling.to_string()]).unwrap();
+            assert_eq!(*types.kind(ty), expected, "{spelling}");
+        }
+        let mut types = TypeTable::new(TargetSpec::LINUX_X64_GNU.data_model());
+        assert!(builtin_type(&mut types, &["_Float16".to_string()]).is_none());
     }
 }

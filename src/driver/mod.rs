@@ -40,14 +40,15 @@ Preprocessor and language:
   -g                            accepted (debug info is not emitted yet)
   -Wall/-Wextra/-Werror/-w      diagnostic policy
   -f<flag>                      accepted for GCC compatibility
-  -m64                          target Windows x86-64 (MSVC ABI)
+  -m64                          target x86-64 (MSVC ABI on Windows, System V on Linux)
   -h, --help, --version
 
 Environment:
-  RCC_LINKER may name link.exe or lld-link.exe; RCC_DUMPBIN may name dumpbin.exe.
-  Headers and library directories are located through cpp_toolchain; rcc finds
-  the linker itself in the installed Visual Studio toolset. No C compiler is
-  invoked.";
+  RCC_LINKER names the linker (link.exe/lld-link.exe on Windows, ld/ld.lld on
+  Linux). RCC_DUMPBIN (Windows) or RCC_OBJDUMP (Linux) selects the -S
+  disassembler. On Linux, RCC_SYSROOT and RCC_INCLUDE_PATH can point header
+  and toolchain discovery at another root. Headers, startup objects and
+  libraries are found by the platform layer; no C compiler is invoked.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Source,

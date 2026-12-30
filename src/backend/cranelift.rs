@@ -20,8 +20,8 @@ use crate::ir::{
 };
 
 use super::abi::{
-    self, Abi, CallArgumentKind, HiddenArgument, VaArgPlan, ValuePart, ValuePlan,
-    VariadicProloguePlan,
+    self, Abi, CallArgumentKind, HiddenArgument, VaArgPart, VaArgPlan, VaClass, ValuePart,
+    ValuePlan, VariadicCallPlan, VariadicProloguePlan,
 };
 use super::unwind::{self, UnwindPolicy};
 use super::{Backend, Options};
@@ -65,12 +65,20 @@ fn object(
             .set("preserve_frame_pointers", "true")
             .map_err(|error| format!("cannot preserve frame pointers: {error}"))?;
     }
+    if abi.pinned_register_required() {
+        flags
+            .set("enable_pinned_reg", "true")
+            .map_err(|error| format!("cannot enable the ABI scratch register: {error}"))?;
+    }
     let isa = isa::lookup_by_name(&options.target)
         .map_err(|error| format!("cannot select target: {error}"))?
         .finish(settings::Flags::new(flags))
         .map_err(|error| format!("cannot configure target: {error}"))?;
-    let builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
+    let mut builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
         .map_err(|error| format!("cannot create object builder: {error}"))?;
+    if options.unwind == UnwindPolicy::SystemVEhFrame {
+        builder.unwind_info(true);
+    }
     let mut module = ObjectModule::new(builder);
     if module.target_config().default_call_conv != abi.default_call_conv() {
         return Err(format!(
@@ -335,6 +343,9 @@ fn define_function(
             variadic: function_plan.variadic.clone(),
             result: function_type.result,
             return_pointer: None,
+            function_id,
+            variadic_save_area: None,
+            variadic_thunk_counter: 0,
         };
 
         let mut argument_index = usize::from(function_plan.sret);
@@ -372,23 +383,70 @@ fn define_function(
                     emitter.copy_bytes(address, 0, value, 0, *size)?;
                     argument_index += 1;
                 }
+                ValuePlan::Stack { size, padding, .. } => {
+                    if *padding > 0 {
+                        arguments.get(argument_index).ok_or_else(|| {
+                            "function is missing an aggregate-alignment parameter".to_string()
+                        })?;
+                        argument_index += 1;
+                    }
+                    let value = *arguments.get(argument_index).ok_or_else(|| {
+                        "function is missing a stack aggregate parameter".to_string()
+                    })?;
+                    emitter.copy_bytes(address, 0, value, 0, *size)?;
+                    argument_index += 1;
+                }
             }
         }
         if let Some(variadic) = &function_plan.variadic {
             let ptr_type = emitter.ptr_ty();
-            let frame = emitter.builder.ins().get_frame_pointer(ptr_type);
-            for spill in &variadic.spills {
-                let value = *arguments.get(spill.argument_index).ok_or_else(|| {
-                    "variadic function is missing a register-slot parameter".to_string()
-                })?;
-                let displacement = i64::try_from(spill.displacement)
-                    .map_err(|_| "variadic spill area is too large".to_string())?;
-                let displacement = emitter.builder.ins().iconst(ptr_type, displacement);
-                let home = emitter.builder.ins().iadd(frame, displacement);
-                emitter
-                    .builder
-                    .ins()
-                    .store(emitter.mem_flags, value, home, 0);
+            match variadic {
+                VariadicProloguePlan::WindowsX64 { spills, .. } => {
+                    let frame = emitter.builder.ins().get_frame_pointer(ptr_type);
+                    for spill in spills {
+                        let value = *arguments.get(spill.argument_index).ok_or_else(|| {
+                            "variadic function is missing a register-slot parameter".to_string()
+                        })?;
+                        let displacement = i64::try_from(spill.displacement)
+                            .map_err(|_| "variadic spill area is too large".to_string())?;
+                        let displacement = emitter.builder.ins().iconst(ptr_type, displacement);
+                        let home = emitter.builder.ins().iadd(frame, displacement);
+                        emitter
+                            .builder
+                            .ins()
+                            .store(emitter.mem_flags, value, home, 0);
+                    }
+                }
+                VariadicProloguePlan::SystemVX64 {
+                    save_area_size,
+                    save_area_align,
+                    spills,
+                    ..
+                } => {
+                    let size = u32::try_from(*save_area_size)
+                        .map_err(|_| "variadic register-save area is too large".to_string())?;
+                    let alignment = (*save_area_align).max(1).min(16).trailing_zeros() as u8;
+                    let slot = emitter.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        size,
+                        alignment,
+                    ));
+                    let save_area = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
+                    for spill in spills {
+                        let value = *arguments.get(spill.argument_index).ok_or_else(|| {
+                            "variadic function is missing a register-slot parameter".to_string()
+                        })?;
+                        let displacement = i32::try_from(spill.displacement)
+                            .map_err(|_| "variadic spill offset is too large".to_string())?;
+                        emitter.builder.ins().store(
+                            emitter.mem_flags,
+                            value,
+                            save_area,
+                            displacement,
+                        );
+                    }
+                    emitter.variadic_save_area = Some(save_area);
+                }
             }
         }
 
@@ -470,6 +528,9 @@ struct Emitter<'a, 'b> {
     variadic: Option<VariadicProloguePlan>,
     result: TypeId,
     return_pointer: Option<Value>,
+    function_id: FunctionId,
+    variadic_save_area: Option<Value>,
+    variadic_thunk_counter: usize,
 }
 
 impl Emitter<'_, '_> {
@@ -622,6 +683,12 @@ impl Emitter<'_, '_> {
                     .map_err(|message| self.frontend.error(function.offset, message))?;
                 let zero = self.zero_value(ty);
                 self.builder.ins().return_(&[zero]);
+            }
+            ValuePlan::Stack { .. } => {
+                return Err(self.frontend.error(
+                    function.offset,
+                    "aggregate results cannot be returned on the stack",
+                ));
             }
         }
         self.terminated = true;
@@ -871,6 +938,11 @@ impl Emitter<'_, '_> {
                             ValuePlan::Scalar => {
                                 return Err("missing aggregate return ABI".into());
                             }
+                            ValuePlan::Stack { .. } => {
+                                return Err(
+                                    "aggregate results cannot be returned on the stack".into()
+                                );
+                            }
                         }
                     }
                     Some(value) => {
@@ -1087,6 +1159,7 @@ impl Emitter<'_, '_> {
     fn va_start(&mut self, list: ExprId) -> Result<(), String> {
         let _list_ty = self.va_list_object_type(list)?;
         let address = self.eval_scalar(list)?;
+        let save_area = self.variadic_save_area;
         let variadic = self.variadic.clone().ok_or_else(|| {
             self.frontend.error(
                 self.expr(list).offset,
@@ -1100,6 +1173,7 @@ impl Emitter<'_, '_> {
             &variadic,
             pointer_ty,
             address,
+            save_area,
         )
     }
 
@@ -1148,7 +1222,151 @@ impl Emitter<'_, '_> {
                     Ok(current)
                 }
             }
+            VaArgPlan::SystemV {
+                size,
+                align,
+                parts,
+                memory,
+            } => self.va_arg_systemv_address(current, size, align, &parts, memory),
         }
+    }
+
+    fn va_arg_systemv_address(
+        &mut self,
+        tag: Value,
+        size: usize,
+        align: usize,
+        parts: &[VaArgPart],
+        memory: bool,
+    ) -> Result<Value, String> {
+        let pointer_ty = self.ptr_ty();
+        let alignment = align.max(8);
+        let (_, result) = self.temp_slot(size.max(1), alignment)?;
+        self.zero_range(result, 0, size)?;
+
+        let gp_offset = self.builder.ins().load(types::I32, self.mem_flags, tag, 0);
+        let fp_offset = self.builder.ins().load(types::I32, self.mem_flags, tag, 4);
+        let overflow = self.builder.ins().load(pointer_ty, self.mem_flags, tag, 8);
+        let save_area = self.builder.ins().load(pointer_ty, self.mem_flags, tag, 16);
+
+        if memory {
+            self.va_arg_overflow_copy(tag, overflow, result, size, alignment, pointer_ty)?;
+            return Ok(result);
+        }
+
+        let gpr_needed = parts
+            .iter()
+            .filter(|part| part.class == VaClass::Integer)
+            .count();
+        let fp_needed = parts
+            .iter()
+            .filter(|part| part.class == VaClass::Sse)
+            .count();
+        let mut conditions = Vec::new();
+        if gpr_needed > 6 {
+            conditions.push(self.builder.ins().iconst(types::I8, 0));
+        } else if gpr_needed > 0 {
+            let limit = self
+                .builder
+                .ins()
+                .iconst(types::I32, ((6 - gpr_needed) * 8) as i64);
+            conditions.push(self.builder.ins().icmp(
+                IntCC::UnsignedLessThanOrEqual,
+                gp_offset,
+                limit,
+            ));
+        }
+        if fp_needed > 8 {
+            conditions.push(self.builder.ins().iconst(types::I8, 0));
+        } else if fp_needed > 0 {
+            let limit = self
+                .builder
+                .ins()
+                .iconst(types::I32, (48 + (8 - fp_needed) * 16) as i64);
+            conditions.push(self.builder.ins().icmp(
+                IntCC::UnsignedLessThanOrEqual,
+                fp_offset,
+                limit,
+            ));
+        }
+        let available = conditions
+            .into_iter()
+            .reduce(|left, right| self.builder.ins().band(left, right))
+            .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 1));
+
+        let register_block = self.new_block();
+        let overflow_block = self.new_block();
+        let merge_block = self.new_block();
+        self.builder
+            .ins()
+            .brif(available, register_block, &[], overflow_block, &[]);
+        self.terminated = true;
+
+        self.switch_to(register_block);
+        let mut gp_cursor = gp_offset;
+        let mut fp_cursor = fp_offset;
+        for part in parts {
+            let class = part.class;
+            let part_type = match class {
+                VaClass::Integer => types::I64,
+                VaClass::Sse => types::F64,
+            };
+            let offset = match class {
+                VaClass::Integer => gp_cursor,
+                VaClass::Sse => fp_cursor,
+            };
+            let offset = self.builder.ins().uextend(types::I64, offset);
+            let slot = self.builder.ins().iadd(save_area, offset);
+            let value = self.builder.ins().load(part_type, self.mem_flags, slot, 0);
+            let physical = ValuePart {
+                offset: part.offset,
+                size: part.size,
+                ir_type: part_type,
+            };
+            self.store_aggregate_part(result, &physical, value)?;
+            match class {
+                VaClass::Integer => {
+                    gp_cursor = self.builder.ins().iadd_imm_s(gp_cursor, 8);
+                }
+                VaClass::Sse => {
+                    fp_cursor = self.builder.ins().iadd_imm_s(fp_cursor, 16);
+                }
+            }
+        }
+        self.builder.ins().store(self.mem_flags, gp_cursor, tag, 0);
+        self.builder.ins().store(self.mem_flags, fp_cursor, tag, 4);
+        self.jump_to(merge_block);
+
+        self.switch_to(overflow_block);
+        self.va_arg_overflow_copy(tag, overflow, result, size, alignment, pointer_ty)?;
+        self.jump_to(merge_block);
+        self.switch_to(merge_block);
+        Ok(result)
+    }
+
+    fn va_arg_overflow_copy(
+        &mut self,
+        tag: Value,
+        overflow: Value,
+        result: Value,
+        size: usize,
+        alignment: usize,
+        pointer_ty: ir::Type,
+    ) -> Result<(), String> {
+        let overflow = if alignment > 1 {
+            let mask = alignment - 1;
+            let mask_value = self.builder.ins().iconst(pointer_ty, mask as i64);
+            let sum = self.builder.ins().iadd(overflow, mask_value);
+            let inverse = self.builder.ins().iconst(pointer_ty, !(mask as i64));
+            self.builder.ins().band(sum, inverse)
+        } else {
+            overflow
+        };
+        self.copy_bytes(result, 0, overflow, 0, size)?;
+        let advance = size.div_ceil(8).saturating_mul(8) as i64;
+        let next = self.builder.ins().iadd_imm_s(overflow, advance);
+        self.builder.ins().store(self.mem_flags, next, tag, 8);
+        Ok(())
     }
 
     fn eval_scalar(&mut self, expression: ExprId) -> Result<Value, String> {
@@ -1405,10 +1623,23 @@ impl Emitter<'_, '_> {
     fn load_aggregate_part(&mut self, address: Value, part: &ValuePart) -> Result<Value, String> {
         let offset =
             i32::try_from(part.offset).map_err(|_| "aggregate offset is too large".to_string())?;
+        let full = part.ir_type.bytes() as usize;
+        if part.size > full {
+            return Err("aggregate part is larger than its physical type".into());
+        }
+        if part.size == full {
+            return Ok(self
+                .builder
+                .ins()
+                .load(part.ir_type, self.mem_flags, address, offset));
+        }
+        let (_, temporary) = self.temp_slot(full, 8)?;
+        self.zero_range(temporary, 0, full)?;
+        self.copy_bytes(temporary, 0, address, part.offset, part.size)?;
         Ok(self
             .builder
             .ins()
-            .load(part.ir_type, self.mem_flags, address, offset))
+            .load(part.ir_type, self.mem_flags, temporary, 0))
     }
 
     fn store_aggregate_part(
@@ -1426,10 +1657,21 @@ impl Emitter<'_, '_> {
         }
         let offset =
             i32::try_from(part.offset).map_err(|_| "aggregate offset is too large".to_string())?;
+        let full = part.ir_type.bytes() as usize;
+        if part.size > full {
+            return Err("aggregate part is larger than its physical type".into());
+        }
+        if part.size == full {
+            self.builder
+                .ins()
+                .store(self.mem_flags, value, address, offset);
+            return Ok(());
+        }
+        let (_, temporary) = self.temp_slot(full, 8)?;
         self.builder
             .ins()
-            .store(self.mem_flags, value, address, offset);
-        Ok(())
+            .store(self.mem_flags, value, temporary, 0);
+        self.copy_bytes(address, part.offset, temporary, 0, part.size)
     }
 
     fn extend_aggregate_bits(&mut self, bits: Value) -> Result<Value, String> {
@@ -2262,6 +2504,7 @@ impl Emitter<'_, '_> {
             result: result_plan,
             sret,
             hidden_arguments,
+            variadic_call,
         } = plan;
         if argument_plans.len() != arguments.len() {
             return Err(format!(
@@ -2308,6 +2551,13 @@ impl Emitter<'_, '_> {
                         self.copy_bytes(copy, 0, source, 0, *size)?;
                         values.push(copy);
                     }
+                    ValuePlan::Stack {
+                        size,
+                        align,
+                        padding,
+                    } => {
+                        self.push_stack_argument(&mut values, *argument, *size, *align, *padding)?;
+                    }
                 },
                 CallArgumentKind::VariadicSlot => match &argument_plan.value {
                     ValuePlan::Scalar => {
@@ -2338,6 +2588,13 @@ impl Emitter<'_, '_> {
                         self.copy_bytes(copy, 0, source, 0, *size)?;
                         values.push(copy);
                     }
+                    ValuePlan::Stack {
+                        size,
+                        align,
+                        padding,
+                    } => {
+                        self.push_stack_argument(&mut values, *argument, *size, *align, *padding)?;
+                    }
                 },
             }
         }
@@ -2356,8 +2613,15 @@ impl Emitter<'_, '_> {
                 values.len()
             ));
         }
-        let signature = self.builder.func.import_signature(raw_signature);
-        let call = self.builder.ins().call_indirect(signature, target, &values);
+        let call = match variadic_call {
+            Some(VariadicCallPlan::SystemV { vector_registers }) => {
+                self.emit_systemv_variadic_call(raw_signature, &values, target, vector_registers)?
+            }
+            None => {
+                let signature = self.builder.func.import_signature(raw_signature);
+                self.builder.ins().call_indirect(signature, target, &values)
+            }
+        };
         match result_plan {
             ValuePlan::Scalar if self.program.types.is_void(function_type.result) => Ok(None),
             ValuePlan::Scalar => {
@@ -2381,7 +2645,64 @@ impl Emitter<'_, '_> {
                 Ok(Some(address))
             }
             ValuePlan::Indirect { .. } => Ok(result_address),
+            ValuePlan::Stack { .. } => {
+                Err("aggregate call results cannot be returned on the stack".into())
+            }
         }
+    }
+
+    fn push_stack_argument(
+        &mut self,
+        values: &mut Vec<Value>,
+        argument: ExprId,
+        size: usize,
+        align: usize,
+        padding: usize,
+    ) -> Result<(), String> {
+        if padding > 0 {
+            let (_, pad) = self.temp_slot(padding, 8)?;
+            self.zero_range(pad, 0, padding)?;
+            values.push(pad);
+        }
+        let rounded = size.max(1).div_ceil(8).saturating_mul(8);
+        let (_, copy) = self.temp_slot(rounded, align.max(8))?;
+        self.zero_range(copy, 0, rounded)?;
+        let source = self.addr(argument)?;
+        self.copy_bytes(copy, 0, source, 0, size)?;
+        values.push(copy);
+        Ok(())
+    }
+
+    fn emit_systemv_variadic_call(
+        &mut self,
+        signature: ir::Signature,
+        values: &[Value],
+        target: Value,
+        vector_registers: usize,
+    ) -> Result<ir::Inst, String> {
+        if vector_registers > 8 {
+            return Err("System V variadic call uses more than eight vector registers".into());
+        }
+        let name = format!(
+            ".rcc.vararg.{}.{}",
+            self.function_id, self.variadic_thunk_counter
+        );
+        self.variadic_thunk_counter += 1;
+        let thunk = self
+            .module
+            .declare_function(&name, Linkage::Local, &signature)
+            .map_err(|error| format!("cannot declare System V variadic thunk: {error}"))?;
+        let bytes = [0xB8, vector_registers as u8, 0, 0, 0, 0x41, 0xFF, 0xE7];
+        self.module
+            .define_function_bytes(thunk, 1, &bytes, &[])
+            .map_err(|error| format!("cannot define System V variadic thunk: {error}"))?;
+        let thunk = self.module.declare_func_in_func(thunk, self.builder.func);
+        let pointer_ty = self.ptr_ty();
+        let saved = self.builder.ins().get_pinned_reg(pointer_ty);
+        self.builder.ins().set_pinned_reg(target);
+        let call = self.builder.ins().call(thunk, values);
+        self.builder.ins().set_pinned_reg(saved);
+        Ok(call)
     }
 
     fn direct_function_name(&self, expression: ExprId) -> Option<String> {
@@ -2395,5 +2716,335 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Function(id) => Some(self.program.functions[id].name.clone()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler_env;
+    use crate::frontend::{self, MacroOp, ParseOptions};
+    use crate::lower;
+    use crate::platform::{AbiKind, Platform, TargetSpec};
+    use object::{Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol};
+    use std::path::{Path, PathBuf};
+
+    static LINUX_TARGET: TargetSpec = TargetSpec::LINUX_X64_GNU;
+
+    struct LinuxTestPlatform {
+        include_paths: Vec<PathBuf>,
+    }
+
+    impl Platform for LinuxTestPlatform {
+        fn name(&self) -> &'static str {
+            "linux-test"
+        }
+
+        fn target(&self) -> &TargetSpec {
+            &LINUX_TARGET
+        }
+
+        fn supports_target(&self, target: &str) -> bool {
+            target == LINUX_TARGET.triple
+        }
+
+        fn target_macros(&self) -> String {
+            "#define __linux__ 1\n".to_string()
+        }
+
+        fn include_paths(&self) -> &[PathBuf] {
+            &self.include_paths
+        }
+
+        fn link(
+            &self,
+            _inputs: &[PathBuf],
+            _output: &Path,
+            _extra_arguments: &[String],
+        ) -> Result<(), String> {
+            Err("the object-generation test does not link".into())
+        }
+
+        fn disassemble(&self, _object: &Path) -> Result<String, String> {
+            Err("the object-generation test does not disassemble".into())
+        }
+
+        fn object_extension(&self) -> &'static str {
+            "o"
+        }
+
+        fn default_executable_name(&self) -> &'static str {
+            "a.out"
+        }
+    }
+
+    fn compile_linux(source: &str) -> Vec<u8> {
+        compile_linux_with_includes(source, Vec::new())
+    }
+
+    fn compile_linux_with_includes(source: &str, include_paths: Vec<PathBuf>) -> Vec<u8> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("linux-abi.c");
+        std::fs::write(&path, source).unwrap();
+        let object =
+            try_compile_linux_path(&path, include_paths, &ParseOptions::default()).unwrap();
+        if let Some(output) = std::env::var_os("RCC_TEST_KEEP_ELF") {
+            std::fs::write(output, &object).unwrap();
+        }
+        object
+    }
+
+    fn try_compile_linux_path(
+        path: &Path,
+        include_paths: Vec<PathBuf>,
+        parse_options: &ParseOptions,
+    ) -> Result<Vec<u8>, String> {
+        let platform = LinuxTestPlatform { include_paths };
+        let compiler = compiler_env::current();
+        let frontend =
+            frontend::parse_with_options(path, parse_options, &platform, compiler.as_ref())?;
+        let program = lower::lower(&frontend, &platform)?;
+        let options = Options {
+            opt_level: "none".into(),
+            target: LINUX_TARGET.triple.into(),
+            abi: AbiKind::SystemVX64,
+            unwind: UnwindPolicy::SystemVEhFrame,
+        };
+        CraneliftBackend.emit_object(&frontend, &program, &options)
+    }
+
+    fn fixture_include_paths() -> Option<Vec<PathBuf>> {
+        let gcc_include = std::env::var_os("RCC_TEST_GCC_INCLUDE")?;
+        let sysroot = PathBuf::from(std::env::var_os("RCC_TEST_LINUX_SYSROOT")?);
+        Some(vec![
+            PathBuf::from(gcc_include),
+            sysroot.join("usr/include/x86_64-linux-gnu"),
+            sysroot.join("usr/include"),
+        ])
+    }
+
+    #[test]
+    fn emits_elf_objects_with_eh_frame_and_variadic_thunks() {
+        let object = compile_linux(
+            r#"
+typedef __builtin_va_list va_list;
+typedef struct Pair { long a; long b; } Pair;
+typedef struct Mix { int i; double d; } Mix;
+typedef struct Big { long a; long b; long c; } Big;
+typedef struct LD { long double value; } LD;
+
+Pair take_pair(Pair p) { p.a += 1; return p; }
+Mix take_mix(Mix m) { m.i += 1; return m; }
+Big take_big(Big b) { b.a += 1; return b; }
+long take_ld(LD value) { return (long)sizeof(value); }
+long take_aligned(int a1, int a2, int a3, int a4, int a5, int a6, int a7, LD value) {
+    return (long)sizeof(value) + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
+
+Pair call_pair(Pair p) { return take_pair(p); }
+Big call_big(Big b) { return take_big(b); }
+
+long sum_variadic(int n, ...) {
+    va_list ap;
+    int total = 0;
+    __builtin_va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        total += __builtin_va_arg(ap, int);
+    __builtin_va_end(ap);
+    return total;
+}
+
+long copy_variadic(int first, ...) {
+    va_list ap, copy;
+    __builtin_va_start(ap, first);
+    __builtin_va_copy(copy, ap);
+    long a = __builtin_va_arg(ap, int);
+    long b = __builtin_va_arg(copy, int);
+    __builtin_va_end(ap);
+    __builtin_va_end(copy);
+    return a + b;
+}
+
+Pair first_pair(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    Pair pair = __builtin_va_arg(ap, Pair);
+    __builtin_va_end(ap);
+    return pair;
+}
+
+double first_double(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    double value = __builtin_va_arg(ap, double);
+    __builtin_va_end(ap);
+    return value;
+}
+
+Big first_big(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    Big value = __builtin_va_arg(ap, Big);
+    __builtin_va_end(ap);
+    return value;
+}
+
+long call_variadic(void) {
+    return sum_variadic(7, 1, 2, 3, 4, 5, 6, 7);
+}
+
+Pair call_pair_variadic(Pair p) { return first_pair(1, p); }
+double call_double_variadic(void) { return first_double(1, 2.5); }
+Big call_big_variadic(Big b) { return first_big(1, b); }
+"#,
+        );
+
+        let file = object::File::parse(&*object).unwrap();
+        assert_eq!(file.format(), BinaryFormat::Elf);
+        assert_eq!(file.architecture(), Architecture::X86_64);
+        assert!(
+            file.section_by_name(".text")
+                .is_some_and(|section| { section.data().is_ok_and(|data| !data.is_empty()) })
+        );
+        assert!(
+            file.section_by_name(".eh_frame")
+                .and_then(|section| section.data().ok())
+                .is_some_and(|data| !data.is_empty())
+        );
+        assert!(file.section_by_name(".note.GNU-stack").is_some());
+        assert!(file.section_by_name(".pdata").is_none());
+        assert!(file.section_by_name(".xdata").is_none());
+
+        let thunk = file
+            .symbols()
+            .find(|symbol| {
+                symbol
+                    .name()
+                    .ok()
+                    .is_some_and(|name| name.starts_with(".rcc.vararg."))
+            })
+            .expect("a System V variadic call should define a raw thunk");
+        assert_eq!(thunk.size(), 8);
+        let section = file
+            .section_by_index(thunk.section_index().unwrap())
+            .unwrap();
+        let data = section.data().unwrap();
+        let address = thunk.address() as usize;
+        let bytes = &data[address..address + 8];
+        assert_eq!(bytes[0], 0xB8);
+        assert!(bytes[1] <= 8);
+        assert_eq!(&bytes[5..], &[0x41, 0xFF, 0xE7]);
+    }
+
+    #[test]
+    fn emits_elf_hello_object_for_linking() {
+        let object = compile_linux(
+            r#"
+extern int puts(const char *);
+int main(void) { return puts("hello from rcc"); }
+"#,
+        );
+        let file = object::File::parse(&*object).unwrap();
+        assert_eq!(file.format(), BinaryFormat::Elf);
+        assert!(file.symbol_by_name("main").is_some());
+        assert!(
+            file.symbols()
+                .any(|symbol| symbol.name().ok() == Some("puts"))
+        );
+        assert!(file.section_by_name(".eh_frame").is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a local Linux sysroot; set RCC_TEST_LINUX_SYSROOT and RCC_TEST_GCC_INCLUDE"]
+    fn compiles_linux_system_headers_when_a_fixture_is_configured() {
+        let Some(include_paths) = fixture_include_paths() else {
+            return;
+        };
+        let object = compile_linux_with_includes(
+            r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <float.h>
+#include <math.h>
+#include <setjmp.h>
+#include <sys/stat.h>
+
+static jmp_buf jump_state;
+int main(void) {
+    struct stat st;
+    int jumped = setjmp(jump_state);
+    if (jumped == 0) {
+        if (stat(".", &st) != 0)
+            return 2;
+        longjmp(jump_state, 7);
+    }
+    printf("%d %.2f %g\n", (int)sizeof(size_t), 1.5, DBL_MAX);
+    return jumped == 7 ? 0 : 3;
+}
+"#,
+            include_paths,
+        );
+        let file = object::File::parse(&*object).unwrap();
+        assert_eq!(file.format(), BinaryFormat::Elf);
+    }
+
+    #[test]
+    #[ignore = "requires a local Linux sysroot and RCC_TEST_LUA_SRC"]
+    fn compiles_lua_linux_sources_when_a_fixture_is_configured() {
+        let Some(include_paths) = fixture_include_paths() else {
+            return;
+        };
+        let Some(lua_source) = std::env::var_os("RCC_TEST_LUA_SRC") else {
+            return;
+        };
+        let lua_source = PathBuf::from(lua_source);
+        let object_directory = std::env::var_os("RCC_TEST_LUA_OBJECT_DIR").map(PathBuf::from);
+        let mut options = ParseOptions::default();
+        options
+            .macro_ops
+            .push(MacroOp::Define("LUA_USE_LINUX".into()));
+
+        let mut sources: Vec<_> = std::fs::read_dir(&lua_source)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "c"))
+            .filter(|path| path.file_name().is_some_and(|name| name != "ltests.c"))
+            .collect();
+        sources.sort();
+        let mut failures = Vec::new();
+        let mut compiled = 0;
+        for source in &sources {
+            match try_compile_linux_path(source, include_paths.clone(), &options) {
+                Ok(object) => {
+                    compiled += 1;
+                    if let Some(directory) = &object_directory {
+                        std::fs::create_dir_all(directory).unwrap();
+                        let name = source.file_stem().unwrap().to_os_string();
+                        let output = directory.join(name).with_extension("o");
+                        std::fs::write(output, object).unwrap();
+                    }
+                }
+                Err(error) => failures.push(format!("{}: {error}", source.display())),
+            }
+        }
+        eprintln!("compiled {compiled} of {} Lua Linux sources", sources.len());
+        assert!(
+            failures.is_empty(),
+            "{} Lua sources failed:\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(compiled >= 30);
     }
 }

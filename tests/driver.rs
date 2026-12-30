@@ -1191,3 +1191,29 @@ int main(void) {
     assert_eq!(run.status.code(), Some(0));
     assert_eq!(run.stdout, b"4 8 8 8 3.00\r\n");
 }
+
+#[test]
+fn calls_functions_whose_names_match_struct_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("tag-function.c");
+    let executable = dir.path().join("tag-function.exe");
+    std::fs::write(
+        &input,
+        r#"struct sample { int value; };
+
+static int sample(int value) {
+    return value + 1;
+}
+
+int main(void) {
+    struct sample item = { 41 };
+    return !(sample(item.value) == 42 && item.value == 41);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}

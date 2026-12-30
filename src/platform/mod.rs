@@ -6,6 +6,7 @@
 //! frontend use this trait rather than Windows-specific APIs, so adding a
 //! platform means implementing one trait and selecting it in [`current`].
 
+mod linux;
 mod target;
 mod windows;
 
@@ -66,7 +67,14 @@ pub fn current() -> Result<Box<dyn Platform>, String> {
     {
         Ok(Box::new(windows::WindowsPlatform::discover()?))
     }
-    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok(Box::new(linux::LinuxPlatform::discover()?))
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     {
         Err("no platform implementation is available for this host".into())
     }
