@@ -13,7 +13,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::frontend::Frontend;
-use crate::ir::types::{TypeId, TypeKind};
+use crate::ir::types::{Qualifiers, TypeId, TypeKind};
 use crate::ir::{
     self as hir, BinaryOp, Expr, ExprId, FunctionId, GlobalId, InitOp, Initializer, LocalId,
     LocalStorage, RelocTarget, StmtId, StmtKind, UnaryOp,
@@ -38,7 +38,7 @@ mod statements;
 mod tests;
 mod variadic;
 
-use analysis::{LocalPromotion, analyze_local_promotion, readonly_label_tables};
+use analysis::{FunctionAnalysis, analyze_function, readonly_label_tables};
 use function::define_function;
 
 pub struct CraneliftBackend;
@@ -230,14 +230,10 @@ fn object(
             })?;
     }
 
-    let promotions: Vec<Option<LocalPromotion>> = program
+    let promotions: Vec<Option<FunctionAnalysis>> = program
         .functions
         .iter()
-        .map(|function| {
-            function
-                .body
-                .map(|_| analyze_local_promotion(program, function))
-        })
+        .map(|function| function.body.map(|_| analyze_function(program, function)))
         .collect();
     let readonly_label_tables = readonly_label_tables(program, &promotions);
     let mut unwind_records = Vec::new();

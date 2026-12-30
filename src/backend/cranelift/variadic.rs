@@ -188,7 +188,7 @@ impl Emitter<'_, '_> {
                 size: part.size,
                 ir_type: part_type,
             };
-            self.store_aggregate_part(result, &physical, value)?;
+            self.store_aggregate_part(result, &physical, value, false)?;
             match class {
                 VaClass::Integer => {
                     gp_cursor = self.builder.ins().iadd_imm_s(gp_cursor, 8);

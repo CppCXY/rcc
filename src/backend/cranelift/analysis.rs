@@ -3,7 +3,7 @@ use super::*;
 /// Per-function facts gathered before lowering: scalar locals that may stay in
 /// SSA, computed-goto usage, and global accesses used to prove label tables
 /// immutable.
-pub(super) struct LocalPromotion {
+pub(super) struct FunctionAnalysis {
     pub(super) declared: Vec<LocalId>,
     pub(super) address_taken: HashSet<LocalId>,
     pub(super) computed_goto: bool,
@@ -29,22 +29,23 @@ pub(super) fn label_table_dispatch(
 
 fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local) -> bool {
     local.storage == LocalStorage::Stack
+        && !types.qualifiers(local.ty).is_volatile
         && (types.is_integer(local.ty)
             || types.is_pointer(local.ty)
             || matches!(types.kind(local.ty), TypeKind::Float | TypeKind::Double))
 }
 
-pub(super) fn analyze_local_promotion(
+pub(super) fn analyze_function(
     program: &hir::Program,
     function: &hir::Function,
-) -> LocalPromotion {
+) -> FunctionAnalysis {
     enum Task {
         Statement(StmtId),
         Expression(ExprId),
         Address(ExprId),
     }
 
-    let mut promotion = LocalPromotion {
+    let mut promotion = FunctionAnalysis {
         declared: Vec::new(),
         address_taken: HashSet::new(),
         computed_goto: false,
@@ -274,7 +275,7 @@ pub(super) fn analyze_local_promotion(
 /// expose or mutate the table, so those tables keep the label-id path.
 pub(super) fn readonly_label_tables(
     program: &hir::Program,
-    promotions: &[Option<LocalPromotion>],
+    promotions: &[Option<FunctionAnalysis>],
 ) -> HashSet<GlobalId> {
     let mut candidates = HashSet::new();
     for (id, global) in program.globals.iter().enumerate() {
@@ -291,6 +292,11 @@ pub(super) fn readonly_label_tables(
             continue;
         };
         if !program.types.is_pointer(element) || program.types.size_of(element) != Some(8) {
+            continue;
+        }
+        if program.types.qualifiers(global.ty).is_volatile
+            || program.types.qualifiers(element).is_volatile
+        {
             continue;
         }
         let Some(size) = length.checked_mul(8) else {

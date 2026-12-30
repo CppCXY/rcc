@@ -35,7 +35,8 @@ impl Emitter<'_, '_> {
                         let slot = self.slot_for(local)?;
                         let ptr = self.ptr_ty();
                         let address = self.builder.ins().stack_addr(ptr, slot, 0);
-                        self.initializer(address, &initializer)?;
+                        let ty = self.program.locals[local].ty;
+                        self.initializer(address, &initializer, self.program.types.qualifiers(ty))?;
                     }
                 }
                 Ok(())
@@ -237,12 +238,13 @@ impl Emitter<'_, '_> {
             StmtKind::Return(value) => {
                 match value {
                     Some(value) if self.program.types.is_record(self.result) => {
+                        let volatile = self.program.types.qualifiers(self.ty(value)).is_volatile;
                         let source = self.addr(value)?;
                         match self.result_plan.clone() {
                             ValuePlan::Direct { parts, .. } => {
                                 let mut values = Vec::with_capacity(parts.len());
                                 for part in &parts {
-                                    values.push(self.load_aggregate_part(source, part)?);
+                                    values.push(self.load_aggregate_part(source, part, volatile)?);
                                 }
                                 self.terminated = true;
                                 self.builder.ins().return_(&values);
@@ -251,7 +253,14 @@ impl Emitter<'_, '_> {
                                 let destination = self.return_pointer.ok_or_else(|| {
                                     "missing aggregate return pointer".to_string()
                                 })?;
-                                self.copy_bytes(destination, 0, source, 0, size)?;
+                                self.copy_bytes_with_flags(
+                                    destination,
+                                    0,
+                                    source,
+                                    0,
+                                    size,
+                                    volatile,
+                                )?;
                                 self.terminated = true;
                                 self.builder.ins().return_(&[destination]);
                             }

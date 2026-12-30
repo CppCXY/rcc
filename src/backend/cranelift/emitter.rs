@@ -54,6 +54,14 @@ impl Emitter<'_, '_> {
         self.module.target_config().pointer_type()
     }
 
+    pub(super) fn mem_flags_for(&self, ty: TypeId) -> MemFlagsData {
+        if self.program.types.qualifiers(ty).is_volatile {
+            self.mem_flags.with_volatile(true)
+        } else {
+            self.mem_flags
+        }
+    }
+
     pub(super) fn ir_type(&self, ty: TypeId) -> Result<ir::Type, String> {
         self.abi.scalar_type(self.module, &self.program.types, ty)
     }
@@ -233,7 +241,7 @@ impl Emitter<'_, '_> {
                     .ok_or_else(|| "initializer has an incomplete type".to_string())?;
                 let align = self.program.types.align_of(ty).max(1);
                 let (_, address) = self.temp_slot(size, align)?;
-                self.initializer(address, initializer)?;
+                self.initializer(address, initializer, Qualifiers::NONE)?;
                 let value = self.load_at(address, 0, ty)?;
                 self.define_variable(variable, ty, value)
             }

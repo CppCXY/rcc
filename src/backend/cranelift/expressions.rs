@@ -45,14 +45,17 @@ impl Emitter<'_, '_> {
                 value,
                 ..
             } if self.program.types.is_record(self.ty(*target)) => {
+                let target_ty = self.ty(*target);
+                let volatile = self.program.types.qualifiers(target_ty).is_volatile
+                    || self.program.types.qualifiers(self.ty(*value)).is_volatile;
                 let destination = self.addr(*target)?;
                 let source = self.addr(*value)?;
                 let size = self
                     .program
                     .types
-                    .size_of(self.ty(*target))
+                    .size_of(target_ty)
                     .ok_or_else(|| "aggregate assignment has incomplete type".to_string())?;
-                self.copy_bytes(destination, 0, source, 0, size)?;
+                self.copy_bytes_with_flags(destination, 0, source, 0, size, volatile)?;
                 Ok(None)
             }
             hir::ExprKind::Comma(expressions) => {
@@ -358,11 +361,21 @@ impl Emitter<'_, '_> {
                 self.terminated = true;
                 self.switch_to(then_block);
                 let source = self.addr(then_expr)?;
-                self.copy_bytes(result, 0, source, 0, size)?;
+                let volatile = self
+                    .program
+                    .types
+                    .qualifiers(self.ty(then_expr))
+                    .is_volatile;
+                self.copy_bytes_with_flags(result, 0, source, 0, size, volatile)?;
                 self.jump_to(merge_block);
                 self.switch_to(else_block);
                 let source = self.addr(else_expr)?;
-                self.copy_bytes(result, 0, source, 0, size)?;
+                let volatile = self
+                    .program
+                    .types
+                    .qualifiers(self.ty(else_expr))
+                    .is_volatile;
+                self.copy_bytes_with_flags(result, 0, source, 0, size, volatile)?;
                 self.jump_to(merge_block);
                 self.switch_to(merge_block);
                 Ok(result)

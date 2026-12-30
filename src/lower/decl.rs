@@ -8,11 +8,12 @@ use super::{
     all_tokens, child, children, direct_tokens, identifier, is_calling_convention, is_kind,
     is_trivia, offset,
 };
-use crate::ir::types::{Field, FunctionType, RecordId, TypeId, TypeKind};
+use crate::ir::types::{Field, FunctionType, Qualifiers, RecordId, TypeId, TypeKind};
 use crate::ir::{Function, FunctionId, Global, Local};
 
 pub(super) enum DItem {
     Star,
+    Qualifiers(Qualifiers),
     LParen,
     RParen,
     Name(String),
@@ -116,6 +117,11 @@ impl Lowerer<'_> {
             CppKind::Syntax(K::TypedefDecl) => self.typedef_declaration(node),
             CppKind::Syntax(K::Declaration | K::FunctionDef) => self.user_declaration(node),
             CppKind::Syntax(K::EmptyStat | K::AttributeList) => Ok(()),
+            CppKind::Syntax(K::MacroCall)
+                if all_tokens(node).any(|token| token.text() == "_Atomic") =>
+            {
+                Err(self.error(node, "_Atomic is not supported yet"))
+            }
             _ => Err(self.error(node, format!("unsupported top-level {:?}", node.kind()))),
         }
     }
@@ -212,10 +218,22 @@ impl Lowerer<'_> {
             if variadic != function_type.variadic {
                 return Err(self.error(node, "inconsistent variadic function type"));
             }
-            if parameter_types != function_type.parameters {
+            if !self
+                .program
+                .types
+                .parameter_types_compatible(&parameter_types, &function_type.parameters)
+            {
                 return Err(self.error(node, "inconsistent function parameter types"));
             }
-            self.define_function(node, &body, &name, ty, storage.is_static, parameter_names)?;
+            self.define_function(
+                node,
+                &body,
+                &name,
+                ty,
+                parameter_types,
+                storage.is_static,
+                parameter_names,
+            )?;
             return Ok(());
         }
 
@@ -244,13 +262,16 @@ impl Lowerer<'_> {
         body: &CppSyntaxNode,
         name: &str,
         ty: TypeId,
+        parameter_types: Vec<TypeId>,
         is_static: bool,
         parameter_names: Vec<Option<String>>,
     ) -> Result<(), String> {
         let TypeKind::Function(function_type) = self.program.types.kind(ty).clone() else {
             return Err(self.error(node, "function definition has non-function type"));
         };
-        if parameter_names.len() != function_type.parameters.len() {
+        if parameter_names.len() != parameter_types.len()
+            || parameter_types.len() != function_type.parameters.len()
+        {
             return Err(self.error(node, "function parameters do not match its type"));
         }
         if parameter_names.iter().any(|name| name.is_none()) {
@@ -263,11 +284,23 @@ impl Lowerer<'_> {
                 let char_ptr = self.program.types.pointer_to(char_ty);
                 self.program.types.pointer_to(char_ptr)
             };
-            let valid_args = function_type.parameters.is_empty()
-                || (function_type.parameters.len() == 2
-                    && function_type.parameters[0] == int_ty
-                    && function_type.parameters[1] == char_ptr_ptr);
-            if is_static || function_type.result != int_ty || !valid_args {
+            let valid_args = parameter_types.is_empty()
+                || (parameter_types.len() == 2
+                    && self
+                        .program
+                        .types
+                        .same_unqualified(parameter_types[0], int_ty)
+                    && self
+                        .program
+                        .types
+                        .same_unqualified(parameter_types[1], char_ptr_ptr));
+            if is_static
+                || !self
+                    .program
+                    .types
+                    .same_unqualified(function_type.result, int_ty)
+                || !valid_args
+            {
                 return Err(self.error(
                     node,
                     "main must return int and take no arguments or (int, char **)",
@@ -281,7 +314,7 @@ impl Lowerer<'_> {
 
         self.scopes.push(Scope::default());
         let mut locals = Vec::new();
-        for (parameter, local_name) in function_type.parameters.iter().zip(parameter_names) {
+        for (parameter, local_name) in parameter_types.iter().zip(parameter_names) {
             let local_name = local_name.expect("checked above");
             if self
                 .scopes
@@ -369,7 +402,11 @@ impl Lowerer<'_> {
             }
             Some(Symbol::Function(id)) => {
                 let function = &mut self.program.functions[id];
-                if function.ty != ty {
+                if !self
+                    .program
+                    .types
+                    .function_types_compatible(function.ty, ty)
+                {
                     return Err(self
                         .frontend
                         .error(at, format!("conflicting declaration of {name}")));
@@ -386,7 +423,7 @@ impl Lowerer<'_> {
             None => {}
         }
         if let Some(system_ty) = self.system_functions.get(name)
-            && *system_ty != ty
+            && !self.program.types.function_types_compatible(*system_ty, ty)
         {
             return Err(self
                 .frontend
@@ -416,15 +453,8 @@ impl Lowerer<'_> {
         let Some(&known_ty) = self.system_functions.get(name) else {
             return ty;
         };
-        let (TypeKind::Function(requested), TypeKind::Function(known)) = (
-            self.program.types.kind(ty).clone(),
-            self.program.types.kind(known_ty).clone(),
-        ) else {
-            return ty;
-        };
-        if requested.result == known.result
-            && requested.parameters == known.parameters
-            && requested.variadic == known.variadic
+        if self.program.types.is_function(ty)
+            && self.program.types.function_types_compatible(ty, known_ty)
         {
             known_ty
         } else {
@@ -630,15 +660,17 @@ impl Lowerer<'_> {
                 CppKind::Syntax(K::ThreadLocalSpec) => {
                     return Err(self.error(&node, "thread-local storage is not supported"));
                 }
+                CppKind::Syntax(K::ConstQual) => {
+                    storage.qualifiers = storage.qualifiers.union(Qualifiers::CONST);
+                }
+                CppKind::Syntax(K::VolatileQual) => {
+                    storage.qualifiers = storage.qualifiers.union(Qualifiers::VOLATILE);
+                }
+                CppKind::Syntax(K::RestrictQual) => {
+                    storage.qualifiers = storage.qualifiers.union(Qualifiers::RESTRICT);
+                }
                 CppKind::Syntax(
-                    K::ConstQual
-                    | K::VolatileQual
-                    | K::RestrictQual
-                    | K::AttributeList
-                    | K::Attribute
-                    | K::NoexceptSpec
-                    | K::InlineSpec
-                    | K::AsmStat,
+                    K::AttributeList | K::Attribute | K::NoexceptSpec | K::InlineSpec | K::AsmStat,
                 ) => {}
                 _ => {}
             }
@@ -646,12 +678,15 @@ impl Lowerer<'_> {
         if storage.is_static && storage.is_extern {
             return Err(self.error(specs, "conflicting storage classes"));
         }
-        let ty = if let Some(ty) = explicit {
+        let mut ty = if let Some(ty) = explicit {
             ty
         } else {
             builtin_type(&mut self.program.types, &builtins)
                 .ok_or_else(|| self.error(specs, "missing or unsupported type specifier"))?
         };
+        if !storage.qualifiers.is_empty() {
+            ty = self.program.types.qualified(ty, storage.qualifiers);
+        }
         Ok((ty, storage))
     }
 
@@ -672,11 +707,16 @@ impl Lowerer<'_> {
             "static" => storage.is_static = true,
             "extern" => storage.is_extern = true,
             "typedef" => storage.is_typedef = true,
-            "inline" | "__inline" | "__forceinline" | "_Noreturn" | "_Alignas" | "const"
-            | "volatile" | "restrict" | "__restrict" | "__restrict__" | "register" | "auto"
-            | "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall"
+            "const" => storage.qualifiers = storage.qualifiers.union(Qualifiers::CONST),
+            "volatile" => storage.qualifiers = storage.qualifiers.union(Qualifiers::VOLATILE),
+            "restrict" | "__restrict" | "__restrict__" => {
+                storage.qualifiers = storage.qualifiers.union(Qualifiers::RESTRICT);
+            }
+            "_Atomic" => return Err("_Atomic is not supported yet".into()),
+            "inline" | "__inline" | "__forceinline" | "_Noreturn" | "_Alignas" | "register"
+            | "auto" | "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall"
             | "__clrcall" | "__extension__" | "__unaligned" | "__ptr32" | "__ptr64" | "__w64"
-            | "__sptr" | "__uptr" | "__declspec" | "_Atomic" => {}
+            | "__sptr" | "__uptr" | "__declspec" => {}
             _ => {
                 if token.kind() == CppKind::Token(Tok::Identifier)
                     && (text.starts_with("__") || text.starts_with("_CRT"))
@@ -873,6 +913,15 @@ impl Lowerer<'_> {
         match node.kind() {
             CppKind::Syntax(K::ArrayType) => items.push(DItem::Array(node.clone())),
             CppKind::Syntax(K::ParameterList) => items.push(DItem::Params(node.clone())),
+            CppKind::Syntax(K::ConstQual) => {
+                items.push(DItem::Qualifiers(Qualifiers::CONST));
+            }
+            CppKind::Syntax(K::VolatileQual) => {
+                items.push(DItem::Qualifiers(Qualifiers::VOLATILE));
+            }
+            CppKind::Syntax(K::RestrictQual) => {
+                items.push(DItem::Qualifiers(Qualifiers::RESTRICT));
+            }
             CppKind::Syntax(K::NameExpr) => {
                 if let Some(name) = identifier(node) {
                     if !is_calling_convention(&name) {
@@ -885,6 +934,16 @@ impl Lowerer<'_> {
                 for element in node.children_with_tokens() {
                     if let Some(token) = element.as_token().cloned() {
                         if is_trivia(&token) {
+                            continue;
+                        }
+                        let qualifiers = match token.text() {
+                            "const" => Qualifiers::CONST,
+                            "volatile" => Qualifiers::VOLATILE,
+                            "restrict" | "__restrict" | "__restrict__" => Qualifiers::RESTRICT,
+                            _ => Qualifiers::NONE,
+                        };
+                        if !qualifiers.is_empty() {
+                            items.push(DItem::Qualifiers(qualifiers));
                             continue;
                         }
                         match token.kind() {
@@ -908,6 +967,9 @@ impl Lowerer<'_> {
         node: &CppSyntaxNode,
         base: TypeId,
     ) -> Result<(Option<String>, TypeId), String> {
+        if all_tokens(node).any(|token| !is_trivia(&token) && token.text() == "_Atomic") {
+            return Err(self.error(node, "_Atomic is not supported yet"));
+        }
         let mut items = Vec::new();
         Self::declarator_items(node, &mut items);
         let mut position = 0;
@@ -928,6 +990,12 @@ impl Lowerer<'_> {
         while matches!(items.get(*position), Some(DItem::Star)) {
             base = self.program.types.pointer_to(base);
             *position += 1;
+            let mut qualifiers = Qualifiers::NONE;
+            while let Some(DItem::Qualifiers(extra)) = items.get(*position) {
+                qualifiers = qualifiers.union(*extra);
+                *position += 1;
+            }
+            base = self.program.types.qualified(base, qualifiers);
         }
         if matches!(items.get(*position), Some(DItem::LParen)) {
             let open = *position;

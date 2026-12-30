@@ -131,6 +131,22 @@ fn reports_frontend_and_codegen_failures() {
              int main(void) { return 0; }\n",
             "conflicting declaration",
         ),
+        (
+            "int main(void) { const int value = 1; value = 2; return value; }\n",
+            "read-only location",
+        ),
+        (
+            "_Atomic(int) counter;\nint main(void) { return 0; }\n",
+            "_Atomic is not supported",
+        ),
+        (
+            "_Atomic int counter;\nint main(void) { return 0; }\n",
+            "_Atomic is not supported",
+        ),
+        (
+            "int main(void) { int value = 0; int * _Atomic pointer = &value; return 0; }\n",
+            "_Atomic is not supported",
+        ),
         ("int main(void) { return 0;\n", "expected"),
     ] {
         std::fs::write(&input, source).unwrap();
@@ -1067,6 +1083,55 @@ int main(void) {
     let run = Command::new(executable).output().unwrap();
     assert_eq!(run.status.code(), Some(0));
     assert_eq!(run.stdout, b"table ok=1\r\n");
+}
+
+#[test]
+fn models_qualified_types_and_preserves_volatile_locals_across_longjmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("qualifiers.c");
+    let executable = dir.path().join("qualifiers.exe");
+    std::fs::write(
+        &input,
+        r#"#include <setjmp.h>
+#include <stdio.h>
+
+static jmp_buf environment;
+
+static int const_parameter(const int value);
+static int const_parameter(const int value) {
+    return value + 1;
+}
+
+static int read_volatile_pointer(const volatile int *pointer) {
+    return *pointer;
+}
+
+struct Pair {
+    int a;
+    const int b;
+};
+
+int main(void) {
+    volatile int value = 0;
+    int jumped = setjmp(environment);
+    if (jumped == 0) {
+        value = 42;
+        longjmp(environment, 1);
+    }
+    int ordinary = 5;
+    struct Pair pair = { 3, 4 };
+    int total = read_volatile_pointer(&ordinary) + const_parameter(4) + pair.a + pair.b;
+    printf("value=%d total=%d\n", value, total);
+    return value == 42 && total == 17 ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"value=42 total=17\r\n");
 }
 
 #[test]

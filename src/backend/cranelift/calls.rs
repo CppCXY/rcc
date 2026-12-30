@@ -110,14 +110,25 @@ impl Emitter<'_, '_> {
                     ValuePlan::Direct { parts, .. } => {
                         let source = self.addr(*argument)?;
                         for part in parts {
-                            values.push(self.load_aggregate_part(source, part)?);
+                            values.push(self.load_aggregate_part(
+                                source,
+                                part,
+                                self.program.types.qualifiers(argument_ty).is_volatile,
+                            )?);
                         }
                     }
                     ValuePlan::Indirect { size } => {
                         let source = self.addr(*argument)?;
                         let align = self.program.types.align_of(argument_ty).max(1);
                         let (_, copy) = self.temp_slot(*size, align)?;
-                        self.copy_bytes(copy, 0, source, 0, *size)?;
+                        self.copy_bytes_with_flags(
+                            copy,
+                            0,
+                            source,
+                            0,
+                            *size,
+                            self.program.types.qualifiers(argument_ty).is_volatile,
+                        )?;
                         values.push(copy);
                     }
                     ValuePlan::Stack {
@@ -146,7 +157,11 @@ impl Emitter<'_, '_> {
                             );
                         }
                         let source = self.addr(*argument)?;
-                        let bits = self.load_aggregate_part(source, &parts[0])?;
+                        let bits = self.load_aggregate_part(
+                            source,
+                            &parts[0],
+                            self.program.types.qualifiers(argument_ty).is_volatile,
+                        )?;
                         let value = self.extend_aggregate_bits(bits)?;
                         values.push(value);
                     }
@@ -154,7 +169,14 @@ impl Emitter<'_, '_> {
                         let source = self.addr(*argument)?;
                         let align = self.program.types.align_of(argument_ty).max(1);
                         let (_, copy) = self.temp_slot(*size, align)?;
-                        self.copy_bytes(copy, 0, source, 0, *size)?;
+                        self.copy_bytes_with_flags(
+                            copy,
+                            0,
+                            source,
+                            0,
+                            *size,
+                            self.program.types.qualifiers(argument_ty).is_volatile,
+                        )?;
                         values.push(copy);
                     }
                     ValuePlan::Stack {
@@ -222,7 +244,7 @@ impl Emitter<'_, '_> {
                 let address =
                     result_address.ok_or_else(|| "missing aggregate result storage".to_string())?;
                 for (part, value) in parts.iter().zip(returned) {
-                    self.store_aggregate_part(address, part, value)?;
+                    self.store_aggregate_part(address, part, value, false)?;
                 }
                 Ok(Some(address))
             }
@@ -250,7 +272,14 @@ impl Emitter<'_, '_> {
         let (_, copy) = self.temp_slot(rounded, align.max(8))?;
         self.zero_range(copy, 0, rounded)?;
         let source = self.addr(argument)?;
-        self.copy_bytes(copy, 0, source, 0, size)?;
+        self.copy_bytes_with_flags(
+            copy,
+            0,
+            source,
+            0,
+            size,
+            self.program.types.qualifiers(self.ty(argument)).is_volatile,
+        )?;
         values.push(copy);
         Ok(())
     }

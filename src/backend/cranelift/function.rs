@@ -1,4 +1,4 @@
-use super::analysis::{LocalPromotion, label_table_targets};
+use super::analysis::{FunctionAnalysis, label_table_targets};
 use super::emitter::{ComputedGotoDispatch, Emitter, TableDispatch};
 use super::*;
 
@@ -11,7 +11,7 @@ pub(super) fn define_function(
     module: &mut ObjectModule,
     function_id: FunctionId,
     function: &hir::Function,
-    promotion: &LocalPromotion,
+    promotion: &FunctionAnalysis,
     readonly_label_tables: &HashSet<GlobalId>,
     unwind_policy: UnwindPolicy,
     abi: &'static dyn Abi,
@@ -179,6 +179,7 @@ pub(super) fn define_function(
             let slot = emitter.slot_for(*local)?;
             let ptr_type = emitter.ptr_ty();
             let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
+            let parameter_volatile = emitter.program.types.qualifiers(ty).is_volatile;
             match plan {
                 ValuePlan::Scalar => {
                     let value = *arguments
@@ -192,7 +193,7 @@ pub(super) fn define_function(
                         let value = *arguments.get(argument_index).ok_or_else(|| {
                             "function is missing an aggregate parameter value".to_string()
                         })?;
-                        emitter.store_aggregate_part(address, part, value)?;
+                        emitter.store_aggregate_part(address, part, value, parameter_volatile)?;
                         argument_index += 1;
                     }
                 }
@@ -200,7 +201,14 @@ pub(super) fn define_function(
                     let value = *arguments.get(argument_index).ok_or_else(|| {
                         "function is missing an indirect parameter value".to_string()
                     })?;
-                    emitter.copy_bytes(address, 0, value, 0, *size)?;
+                    emitter.copy_bytes_with_flags(
+                        address,
+                        0,
+                        value,
+                        0,
+                        *size,
+                        parameter_volatile,
+                    )?;
                     argument_index += 1;
                 }
                 ValuePlan::Stack { size, padding, .. } => {
@@ -213,7 +221,14 @@ pub(super) fn define_function(
                     let value = *arguments.get(argument_index).ok_or_else(|| {
                         "function is missing a stack aggregate parameter".to_string()
                     })?;
-                    emitter.copy_bytes(address, 0, value, 0, *size)?;
+                    emitter.copy_bytes_with_flags(
+                        address,
+                        0,
+                        value,
+                        0,
+                        *size,
+                        parameter_volatile,
+                    )?;
                     argument_index += 1;
                 }
             }

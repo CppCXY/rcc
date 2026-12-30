@@ -313,6 +313,11 @@ impl Lowerer<'_> {
                         "increment/decrement needs a modifiable scalar lvalue",
                     ));
                 }
+                if self.program.types.qualifiers(target_ty).is_const {
+                    return Err(
+                        self.error(&operand_node, "increment/decrement of read-only location")
+                    );
+                }
                 let delta = if op_token.kind() == CppKind::Token(Tok::PlusPlus) {
                     1
                 } else {
@@ -411,6 +416,9 @@ impl Lowerer<'_> {
             if self.program.types.is_array(target_ty) || self.program.types.is_function(target_ty) {
                 return Err(self.error(&left_node, "array or function is not assignable"));
             }
+            if self.program.types.qualifiers(target_ty).is_const {
+                return Err(self.error(&left_node, "assignment of read-only location"));
+            }
             let value = self.expression(&right_node)?;
             let value = self.rvalue(value);
             let value = self.convert_assignment(value, target_ty, &right_node)?;
@@ -431,6 +439,9 @@ impl Lowerer<'_> {
                 return Err(self.error(&left_node, "compound assignment needs an lvalue"));
             }
             let target_ty = self.ty_of(target);
+            if self.program.types.qualifiers(target_ty).is_const {
+                return Err(self.error(&left_node, "assignment of read-only location"));
+            }
             let value = self.expression(&right_node)?;
             let value = self.rvalue(value);
             let (op_ty, value) =
@@ -791,7 +802,7 @@ impl Lowerer<'_> {
             then_ty
         } else if self.program.types.is_pointer(else_ty) {
             else_ty
-        } else if then_ty == else_ty {
+        } else if self.program.types.same_unqualified(then_ty, else_ty) {
             then_ty
         } else {
             return Err(self.error(node, "ternary branches have incompatible types"));
@@ -834,7 +845,8 @@ impl Lowerer<'_> {
             || (self.program.types.is_pointer(target)
                 && (self.program.types.is_pointer(operand_ty)
                     || self.program.types.is_integer(operand_ty)))
-            || (self.program.types.is_record(target) && operand_ty == target)
+            || (self.program.types.is_record(target)
+                && self.program.types.same_unqualified(operand_ty, target))
             || (matches!(self.program.types.kind(target), TypeKind::Bool)
                 && (self.program.types.is_arithmetic(operand_ty)
                     || self.program.types.is_pointer(operand_ty)));
@@ -1697,12 +1709,16 @@ impl Lowerer<'_> {
             .types
             .field(base_ty, field_name)
             .ok_or_else(|| self.error(node, format!("record has no member {field_name}")))?;
+        let field_ty = self
+            .program
+            .types
+            .qualified(field.ty, self.program.types.qualifiers(base_ty));
         Ok(self.add_expr(
             ExprKind::Member {
                 base,
                 offset: field.offset,
             },
-            field.ty,
+            field_ty,
             offset(node),
         ))
     }
@@ -1714,7 +1730,7 @@ impl Lowerer<'_> {
         at: &CppSyntaxNode,
     ) -> Result<ExprId, String> {
         let source_ty = self.ty_of(expression);
-        if source_ty == target {
+        if self.program.types.same_unqualified(source_ty, target) {
             return Ok(expression);
         }
         if self.program.types.is_arithmetic(source_ty) && self.program.types.is_arithmetic(target) {
@@ -1726,7 +1742,9 @@ impl Lowerer<'_> {
         {
             return Ok(self.cast(expression, target, offset(at)));
         }
-        if self.program.types.is_record(target) && source_ty == target {
+        if self.program.types.is_record(target)
+            && self.program.types.same_unqualified(source_ty, target)
+        {
             return Ok(expression);
         }
         Err(self.frontend.error(

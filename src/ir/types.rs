@@ -16,6 +16,48 @@ pub type RecordId = usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Qualifiers {
+    pub is_const: bool,
+    pub is_volatile: bool,
+    pub is_restrict: bool,
+}
+
+impl Qualifiers {
+    pub const NONE: Self = Self {
+        is_const: false,
+        is_volatile: false,
+        is_restrict: false,
+    };
+    pub const CONST: Self = Self {
+        is_const: true,
+        is_volatile: false,
+        is_restrict: false,
+    };
+    pub const VOLATILE: Self = Self {
+        is_const: false,
+        is_volatile: true,
+        is_restrict: false,
+    };
+    pub const RESTRICT: Self = Self {
+        is_const: false,
+        is_volatile: false,
+        is_restrict: true,
+    };
+
+    pub const fn is_empty(self) -> bool {
+        !self.is_const && !self.is_volatile && !self.is_restrict
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            is_const: self.is_const || other.is_const,
+            is_volatile: self.is_volatile || other.is_volatile,
+            is_restrict: self.is_restrict || other.is_restrict,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FunctionType {
     pub result: TypeId,
@@ -70,7 +112,9 @@ pub struct Record {
 pub struct TypeTable {
     data_model: DataModel,
     kinds: Vec<TypeKind>,
-    interned: HashMap<TypeKind, TypeId>,
+    qualifiers: Vec<Qualifiers>,
+    unqualified: Vec<TypeId>,
+    interned: HashMap<(TypeKind, Qualifiers), TypeId>,
     pub records: Vec<Record>,
 }
 
@@ -85,6 +129,8 @@ impl TypeTable {
         let mut table = TypeTable {
             data_model,
             kinds: Vec::new(),
+            qualifiers: Vec::new(),
+            unqualified: Vec::new(),
             interned: HashMap::new(),
             records: Vec::new(),
         };
@@ -112,12 +158,23 @@ impl TypeTable {
     }
 
     pub fn intern(&mut self, kind: TypeKind) -> TypeId {
-        if let Some(id) = self.interned.get(&kind) {
+        self.intern_qualified(kind, Qualifiers::NONE)
+    }
+
+    fn intern_qualified(&mut self, kind: TypeKind, qualifiers: Qualifiers) -> TypeId {
+        if let Some(id) = self.interned.get(&(kind.clone(), qualifiers)) {
             return *id;
         }
+        let unqualified = if qualifiers.is_empty() {
+            TypeId(self.kinds.len() as u32)
+        } else {
+            self.intern_qualified(kind.clone(), Qualifiers::NONE)
+        };
         let id = TypeId(self.kinds.len() as u32);
         self.kinds.push(kind.clone());
-        self.interned.insert(kind, id);
+        self.qualifiers.push(qualifiers);
+        self.unqualified.push(unqualified);
+        self.interned.insert((kind, qualifiers), id);
         id
     }
 
@@ -214,10 +271,65 @@ impl TypeTable {
         &self.kinds[id.0 as usize]
     }
 
+    pub fn qualifiers(&self, id: TypeId) -> Qualifiers {
+        self.qualifiers[id.0 as usize]
+    }
+
+    pub fn without_qualifiers(&self, id: TypeId) -> TypeId {
+        self.unqualified[id.0 as usize]
+    }
+
+    /// Returns a type with `extra` added to its top-level qualifiers. Array
+    /// qualifiers belong to the element type in C; function types cannot be
+    /// qualified, so those qualifiers are ignored.
+    pub fn qualified(&mut self, id: TypeId, extra: Qualifiers) -> TypeId {
+        let qualifiers = self.qualifiers(id).union(extra);
+        if qualifiers.is_empty() {
+            return self.without_qualifiers(id);
+        }
+        match self.kind(id).clone() {
+            TypeKind::Array(element, length) => {
+                let element = self.qualified(element, qualifiers);
+                self.array_of(element, length)
+            }
+            TypeKind::Function(_) => self.without_qualifiers(id),
+            kind => self.intern_qualified(kind, qualifiers),
+        }
+    }
+
+    /// Compare types after ignoring only their top-level qualifiers. Pointee
+    /// qualifiers remain part of the pointer's kind, so `int *` and
+    /// `volatile int *` are still different types.
+    pub fn same_unqualified(&self, left: TypeId, right: TypeId) -> bool {
+        self.kind(left) == self.kind(right)
+    }
+
+    pub fn parameter_types_compatible(&self, left: &[TypeId], right: &[TypeId]) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(left, right)| self.same_unqualified(*left, *right))
+    }
+
+    /// C function type compatibility ignores top-level qualifiers on
+    /// parameters (they qualify the parameter object inside the callee), but
+    /// pointer pointee qualifiers still participate through the type kind.
+    pub fn function_types_compatible(&self, left: TypeId, right: TypeId) -> bool {
+        let (TypeKind::Function(left), TypeKind::Function(right)) =
+            (self.kind(left), self.kind(right))
+        else {
+            return false;
+        };
+        self.same_unqualified(left.result, right.result)
+            && left.variadic == right.variadic
+            && self.parameter_types_compatible(&left.parameters, &right.parameters)
+    }
+
     pub fn primitive(&self, kind: TypeKind) -> TypeId {
         *self
             .interned
-            .get(&kind)
+            .get(&(kind, Qualifiers::NONE))
             .expect("primitive type is pre-interned")
     }
 
@@ -489,6 +601,25 @@ impl TypeTable {
     }
 
     pub fn type_name(&self, id: TypeId) -> String {
+        let name = self.base_type_name(id);
+        let qualifiers = self.qualifiers(id);
+        if qualifiers.is_empty() {
+            return name;
+        }
+        let mut words = Vec::new();
+        if qualifiers.is_const {
+            words.push("const");
+        }
+        if qualifiers.is_volatile {
+            words.push("volatile");
+        }
+        if qualifiers.is_restrict {
+            words.push("restrict");
+        }
+        format!("{name} ({})", words.join(" "))
+    }
+
+    fn base_type_name(&self, id: TypeId) -> String {
         match self.kind(id) {
             TypeKind::Void => "void".into(),
             TypeKind::Bool => "_Bool".into(),
@@ -646,5 +777,55 @@ mod tests {
                 target.triple
             );
         }
+    }
+
+    #[test]
+    fn qualifiers_are_part_of_type_identity_but_not_layout() {
+        let mut table = TypeTable::new(TargetSpec::WINDOWS_X64_MSVC.data_model());
+        let int = table.int();
+        let const_int = table.qualified(int, Qualifiers::CONST);
+        let volatile_int = table.qualified(int, Qualifiers::VOLATILE);
+        assert_ne!(int, const_int);
+        assert_eq!(table.size_of(int), table.size_of(volatile_int));
+        assert!(table.same_unqualified(int, const_int));
+        assert!(table.qualifiers(const_int).is_const);
+        assert!(table.qualifiers(volatile_int).is_volatile);
+
+        let volatile_pointer = table.pointer_to(volatile_int);
+        let plain_pointer = table.pointer_to(int);
+        assert_eq!(table.pointee(volatile_pointer), Some(volatile_int));
+        assert!(!table.same_unqualified(volatile_pointer, plain_pointer));
+        let const_pointer = table.qualified(volatile_pointer, Qualifiers::CONST);
+        assert!(table.qualifiers(const_pointer).is_const);
+        assert_eq!(table.pointee(const_pointer), Some(volatile_int));
+
+        let array = table.array_of(int, Some(4));
+        let volatile_array = table.qualified(array, Qualifiers::VOLATILE);
+        assert!(table.qualifiers(volatile_array).is_empty());
+        assert_eq!(table.element(volatile_array), Some(volatile_int));
+
+        let first = table.function_type(FunctionType {
+            result: int,
+            parameters: vec![const_int],
+            variadic: false,
+        });
+        let second = table.function_type(FunctionType {
+            result: const_int,
+            parameters: vec![int],
+            variadic: false,
+        });
+        assert!(table.function_types_compatible(first, second));
+
+        let first = table.function_type(FunctionType {
+            result: int,
+            parameters: vec![volatile_pointer],
+            variadic: false,
+        });
+        let second = table.function_type(FunctionType {
+            result: int,
+            parameters: vec![plain_pointer],
+            variadic: false,
+        });
+        assert!(!table.function_types_compatible(first, second));
     }
 }

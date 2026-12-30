@@ -66,7 +66,14 @@ src/
   当前通用代码生成优化包括：已知非变参函数的直接调用（导入函数使用
   PC-relative 重定位）、密集 `switch` 的跳转表、非取地址标量局部变量的
   SSA/寄存器化，以及 computed goto 的共享分派块和只读静态 label 地址表的
-  按索引直接分派。
+  按索引直接分派。`backend/cranelift/` 按入口、函数、表达式、语句、内存、
+  标量运算、调用、变参和语义分析拆分为单目录多文件；`const`/`volatile`/
+  `restrict` 等限定符在 `ir` 类型表中建模，并在 lowering 中传播到访问。
+- **优化分层**：目前不设单独的 `opt/` 目录；Cranelift 已承担通用 SSA、GVN、
+  LICM 和寄存器分配，rcc 自己负责 HIR/ABI 相关的 lowering 优化。等出现多个
+  目标无关的 HIR 变换（例如内联、常量折叠、CFG 化简）时，再引入 `src/opt/`
+  和 pass manager。针对单个 case 的规则应放进对应的 lowering 或 pass 模块，
+  不应积累成一个无边界的 “optimization” 目录。
 - **driver**：解析 GCC 风格选项，支持多源文件、编译/预处理/仅语法检查、目标文件
   与已有 `.obj`/`.lib`（Windows）或 `.o`/`.a`（Linux）混合链接。
 
@@ -244,8 +251,10 @@ rcc hello.o -o hello
   会报告首个错误及源文件行列。
 - `#pragma pack` 等打包布局不生效（按自然对齐布局）；`#line` 不影响诊断位置；
   预处理对 `#include MACRO` 只支持简单对象宏展开。
-- `volatile` 限定符尚未建模：访问不保证保留强制重读/写的语义；非取地址的
-  `volatile` 标量局部变量也会参与 SSA 提升。
+- `const`/`volatile`/`restrict` 限定符已进入类型模型并传播到对象、指针、成员和
+  内存访问；`volatile` 局部变量不做 SSA 提升，访问使用 volatile 内存标志，对只读
+  左值的赋值和自增会报错。C11 `_Atomic` 尚未实现，声明会明确报错；完整 const
+  正确性诊断仍不完整。
 - `-g` 只接受不生成 DWARF/CodeView 调试信息；`-S` 输出是平台反汇编器的清单，
   不是可重新汇编的 GCC 汇编文本。
 - Apple AArch64（macOS arm64）只有目标数据模型常量，ABI/平台/unwind 尚未实现。

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use crate::frontend::Frontend;
-use crate::ir::types::{RecordId, TypeId};
+use crate::ir::types::{Qualifiers, RecordId, TypeId};
 use crate::ir::{
     self, Expr, ExprId, ExprKind, FunctionId, GlobalId, LocalId, LocalStorage, RelocTarget, Stmt,
     StmtId, StmtKind,
@@ -68,6 +68,7 @@ pub(super) struct StorageSpec {
     pub(super) is_typedef: bool,
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
+    pub(super) qualifiers: Qualifiers,
 }
 
 pub(super) struct FunctionState {
@@ -160,7 +161,11 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn cast(&mut self, expression: ExprId, target: TypeId, offset: usize) -> ExprId {
-        if self.ty_of(expression) == target {
+        if self
+            .program
+            .types
+            .same_unqualified(self.ty_of(expression), target)
+        {
             return expression;
         }
         self.add_expr(ExprKind::Cast(expression), target, offset)
