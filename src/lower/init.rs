@@ -861,7 +861,7 @@ impl Lowerer<'_> {
                 };
                 Ok(ConstValue::Float(
                     if matches!(self.program.types.kind(result_ty), TypeKind::Float) {
-                        result as f64 as f32 as f64
+                        result as f32 as f64
                     } else {
                         result
                     },

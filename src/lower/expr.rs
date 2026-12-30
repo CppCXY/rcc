@@ -924,7 +924,7 @@ impl Lowerer<'_> {
                     }
                 } else if let Some(node) = element.as_node() {
                     match node.kind() {
-                        CppKind::Syntax(K::NamedType) => named = node_identifier(&node),
+                        CppKind::Syntax(K::NamedType) => named = node_identifier(node),
                         CppKind::Syntax(
                             K::ConstQual | K::VolatileQual | K::RestrictQual | K::AttributeList,
                         ) => {}
@@ -989,13 +989,13 @@ impl Lowerer<'_> {
         let callee_ty = self.ty_of(callee);
         let TypeKind::Pointer(pointee) = self.program.types.kind(callee_ty).clone() else {
             return Err(self.error(
-                &callee_node,
+                callee_node,
                 "called object is not a function or function pointer",
             ));
         };
         let TypeKind::Function(function_type) = self.program.types.kind(pointee).clone() else {
             return Err(self.error(
-                &callee_node,
+                callee_node,
                 "called object is not a function or function pointer",
             ));
         };

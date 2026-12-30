@@ -37,6 +37,7 @@ pub(super) struct SystemVX64Abi;
 pub(super) static SYSTEMV_X64: SystemVX64Abi = SystemVX64Abi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // "NO_CLASS" is the psABI spelling.
 enum Class {
     NoClass,
     Integer,
@@ -770,7 +771,7 @@ fn classify_into(
     }
     let class = match types.kind(ty) {
         TypeKind::LongDouble => {
-            if offset % types.align_of(ty).max(1) != 0 || size != 16 {
+            if !offset.is_multiple_of(types.align_of(ty).max(1)) || size != 16 {
                 return Ok(false);
             }
             let first = offset / 8;

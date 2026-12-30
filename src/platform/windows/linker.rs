@@ -19,7 +19,7 @@ pub(super) fn link(
     extra_arguments: &[String],
 ) -> Result<(), String> {
     let linker = linker_discovery::find(environment)?;
-    let arguments = command_arguments(&environment, output, extra_arguments)?;
+    let arguments = command_arguments(environment, output, extra_arguments)?;
 
     let mut command = Command::new(&linker);
     command.args(&arguments);

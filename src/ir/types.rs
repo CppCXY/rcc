@@ -681,7 +681,7 @@ pub fn round_up(value: usize, align: usize) -> usize {
     if align <= 1 {
         value
     } else {
-        (value + align - 1) / align * align
+        value.div_ceil(align) * align
     }
 }
 

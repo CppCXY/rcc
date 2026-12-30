@@ -18,7 +18,7 @@ impl Emitter<'_, '_> {
         }
         let target_kind = self.program.types.kind(to).clone();
         match target_kind {
-            TypeKind::Bool => return self.truthy(value, from),
+            TypeKind::Bool => self.truthy(value, from),
             TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
                 if self.program.types.is_float(from) {
                     let from_ir = self.ir_type(from)?;
@@ -53,7 +53,7 @@ impl Emitter<'_, '_> {
                         self.builder.ins().fcvt_from_sint(to_ir, value)
                     });
                 }
-                return Err(self.frontend.error(at, "unsupported float conversion"));
+                Err(self.frontend.error(at, "unsupported float conversion"))
             }
             TypeKind::Pointer(_) => {
                 if self.program.types.is_pointer(from) {
@@ -62,7 +62,7 @@ impl Emitter<'_, '_> {
                 if self.program.types.is_integer(from) {
                     return Ok(self.extend_to_pointer(value, from));
                 }
-                return Err(self.frontend.error(at, "unsupported pointer conversion"));
+                Err(self.frontend.error(at, "unsupported pointer conversion"))
             }
             _ if self.program.types.is_integer(to) => {
                 let to_ir = self.ir_type(to)?;
@@ -178,8 +178,7 @@ impl Emitter<'_, '_> {
             .and_then(|element| self.program.types.size_of(element))
             .unwrap_or(0);
         Ok(if size == 0 {
-            let zero = self.builder.ins().iconst(types::I64, 0);
-            zero
+            self.builder.ins().iconst(types::I64, 0)
         } else if size == 1 {
             index
         } else {

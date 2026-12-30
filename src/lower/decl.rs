@@ -21,6 +21,12 @@ pub(super) enum DItem {
     Params(CppSyntaxNode),
 }
 
+struct ParsedParameters {
+    types: Vec<TypeId>,
+    names: Vec<Option<String>>,
+    variadic: bool,
+}
+
 impl Lowerer<'_> {
     pub(super) fn run(&mut self) -> Result<(), String> {
         for node in self.frontend.tree.get_red_root().children() {
@@ -46,7 +52,7 @@ impl Lowerer<'_> {
                 }
             })
             .collect();
-        for (name, at) in unresolved {
+        if let Some((name, at)) = unresolved.into_iter().next() {
             return Err(self
                 .frontend
                 .error(at, format!("static function {name} has no definition")));
@@ -210,8 +216,11 @@ impl Lowerer<'_> {
                     "function definitions returning function pointers are not supported",
                 )
             })?;
-            let (parameter_types, parameter_names, variadic) =
-                self.parse_parameter_list(&parameter_list)?;
+            let ParsedParameters {
+                types: parameter_types,
+                names: parameter_names,
+                variadic,
+            } = self.parse_parameter_list(&parameter_list)?;
             let TypeKind::Function(function_type) = self.program.types.kind(ty).clone() else {
                 unreachable!();
             };
@@ -256,6 +265,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn define_function(
         &mut self,
         node: &CppSyntaxNode,
@@ -480,11 +490,9 @@ impl Lowerer<'_> {
         let defined = !storage.is_extern || init.is_some();
 
         match self.symbols.get(name).copied() {
-            Some(Symbol::Function(_)) => {
-                return Err(self
-                    .frontend
-                    .error(at, format!("{name} is already declared as a function")));
-            }
+            Some(Symbol::Function(_)) => Err(self
+                .frontend
+                .error(at, format!("{name} is already declared as a function"))),
             Some(Symbol::Global(id)) => {
                 let global = &mut self.program.globals[id];
                 if !types_compatible(&self.program.types, global.ty, ty) {
@@ -492,12 +500,12 @@ impl Lowerer<'_> {
                         .frontend
                         .error(at, format!("conflicting declaration of {name}")));
                 }
-                if global.is_static != storage.is_static {
-                    if !(global.is_static && storage.is_extern && !defined) {
-                        return Err(self
-                            .frontend
-                            .error(at, format!("conflicting linkage for {name}")));
-                    }
+                if global.is_static != storage.is_static
+                    && !(global.is_static && storage.is_extern && !defined)
+                {
+                    return Err(self
+                        .frontend
+                        .error(at, format!("conflicting linkage for {name}")));
                 }
                 if defined && global.defined && init.is_some() && global.init.is_some() {
                     return Err(self
@@ -923,10 +931,10 @@ impl Lowerer<'_> {
                 items.push(DItem::Qualifiers(Qualifiers::RESTRICT));
             }
             CppKind::Syntax(K::NameExpr) => {
-                if let Some(name) = identifier(node) {
-                    if !is_calling_convention(&name) {
-                        items.push(DItem::Name(name));
-                    }
+                if let Some(name) = identifier(node)
+                    && !is_calling_convention(&name)
+                {
+                    items.push(DItem::Name(name));
                 }
             }
             CppKind::Syntax(K::AttributeList | K::Attribute | K::MacroCall) => {}
@@ -1097,7 +1105,11 @@ impl Lowerer<'_> {
                         self.error(node, "function cannot return an array or function type")
                     );
                 }
-                let (parameters, _, variadic) = self.parse_parameter_list(node)?;
+                let ParsedParameters {
+                    types: parameters,
+                    variadic,
+                    ..
+                } = self.parse_parameter_list(node)?;
                 Ok(self.program.types.function_type(FunctionType {
                     result: base,
                     parameters,
@@ -1126,29 +1138,36 @@ impl Lowerer<'_> {
         }
     }
 
-    fn parse_parameter_list(
-        &mut self,
-        node: &CppSyntaxNode,
-    ) -> Result<(Vec<TypeId>, Vec<Option<String>>, bool), String> {
+    fn parse_parameter_list(&mut self, node: &CppSyntaxNode) -> Result<ParsedParameters, String> {
         let parameters: Vec<_> = children(node, K::Parameter).collect();
         let variadic =
             direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::Ellipsis));
         if parameters.is_empty() {
-            return Ok((Vec::new(), Vec::new(), variadic));
+            return Ok(ParsedParameters {
+                types: Vec::new(),
+                names: Vec::new(),
+                variadic,
+            });
         }
-        if parameters.len() == 1 && !variadic && child(&parameters[0], K::Declarator).is_none() {
-            if let Some(specs) = child(&parameters[0], K::DeclSpecifierSeq) {
-                let words: Vec<_> = all_tokens(&specs)
-                    .filter(|token| !is_trivia(token))
-                    .map(|token| token.text().to_string())
-                    .collect();
-                if words.iter().any(|word| word == "void")
-                    && words
-                        .iter()
-                        .all(|word| matches!(word.as_str(), "void" | "const" | "volatile"))
-                {
-                    return Ok((Vec::new(), Vec::new(), false));
-                }
+        if parameters.len() == 1
+            && !variadic
+            && child(&parameters[0], K::Declarator).is_none()
+            && let Some(specs) = child(&parameters[0], K::DeclSpecifierSeq)
+        {
+            let words: Vec<_> = all_tokens(&specs)
+                .filter(|token| !is_trivia(token))
+                .map(|token| token.text().to_string())
+                .collect();
+            if words.iter().any(|word| word == "void")
+                && words
+                    .iter()
+                    .all(|word| matches!(word.as_str(), "void" | "const" | "volatile"))
+            {
+                return Ok(ParsedParameters {
+                    types: Vec::new(),
+                    names: Vec::new(),
+                    variadic: false,
+                });
             }
         }
         let mut types = Vec::new();
@@ -1176,7 +1195,11 @@ impl Lowerer<'_> {
         if variadic && types.is_empty() {
             return Err(self.error(node, "variadic function needs a fixed parameter"));
         }
-        Ok((types, names, variadic))
+        Ok(ParsedParameters {
+            types,
+            names,
+            variadic,
+        })
     }
 }
 

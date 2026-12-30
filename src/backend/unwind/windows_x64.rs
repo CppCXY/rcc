@@ -199,7 +199,7 @@ fn encode_windows_unwind(info: &WinUnwindInfo) -> Result<Vec<u8>, String> {
     for code in &info.codes {
         match code {
             WinUnwindCode::PushNonVolatile { offset, reg } => {
-                bytes.extend_from_slice(&[*offset, (*reg << 4) | 0]);
+                bytes.extend_from_slice(&[*offset, *reg << 4]);
             }
             WinUnwindCode::SetFramePointer { offset } => {
                 bytes.extend_from_slice(&[*offset, 3]);

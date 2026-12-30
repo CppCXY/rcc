@@ -118,7 +118,7 @@ impl Emitter<'_, '_> {
                 format!("local {} has an incomplete type", data.name),
             )
         })?;
-        let align = self.program.types.align_of(data.ty).max(1).min(16);
+        let align = self.program.types.align_of(data.ty).clamp(1, 16);
         let size = u32::try_from(size.max(1)).map_err(|_| "local variable is too large")?;
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,

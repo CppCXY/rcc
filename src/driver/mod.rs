@@ -60,6 +60,7 @@ struct Input {
     kind: InputKind,
 }
 
+#[derive(Default)]
 struct Cli {
     inputs: Vec<Input>,
     output: Option<PathBuf>,
@@ -78,30 +79,6 @@ struct Cli {
     emit_dependencies: bool,
     dependency_file: Option<PathBuf>,
     dependency_target: Option<String>,
-}
-
-impl Default for Cli {
-    fn default() -> Self {
-        Self {
-            inputs: Vec::new(),
-            output: None,
-            preprocess_only: false,
-            compile_only: false,
-            assemble_only: false,
-            syntax_only: false,
-            pp_options: ParseOptions::default(),
-            backend_options: BackendOptions::default(),
-            link_args: Vec::new(),
-            warnings_as_errors: false,
-            suppress_warnings: false,
-            help: false,
-            version: false,
-            requested_target: None,
-            emit_dependencies: false,
-            dependency_file: None,
-            dependency_target: None,
-        }
-    }
 }
 
 pub fn main() -> ExitCode {
@@ -345,13 +322,14 @@ fn default_compile_output(input: &Path, extension: &str) -> PathBuf {
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(format!(
-                "output directory {} does not exist",
-                parent.display()
-            ));
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        return Err(format!(
+            "output directory {} does not exist",
+            parent.display()
+        ));
     }
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
@@ -497,53 +475,53 @@ fn parse_arguments() -> Result<Cli, String> {
                     cli.link_args.push(take_string(&mut arguments, "-L")?);
                 }
                 _ => {
-                    if let Some(rest) = text.strip_prefix("-o") {
-                        if !rest.is_empty() {
-                            if cli.output.is_some() {
-                                return Err("output specified more than once".into());
-                            }
-                            cli.output = Some(PathBuf::from(rest));
-                            continue;
+                    if let Some(rest) = text.strip_prefix("-o")
+                        && !rest.is_empty()
+                    {
+                        if cli.output.is_some() {
+                            return Err("output specified more than once".into());
                         }
+                        cli.output = Some(PathBuf::from(rest));
+                        continue;
                     }
-                    if let Some(rest) = text.strip_prefix("-I") {
-                        if !rest.is_empty() {
-                            cli.pp_options.include_dirs.push(PathBuf::from(rest));
-                            continue;
-                        }
+                    if let Some(rest) = text.strip_prefix("-I")
+                        && !rest.is_empty()
+                    {
+                        cli.pp_options.include_dirs.push(PathBuf::from(rest));
+                        continue;
                     }
-                    if let Some(rest) = text.strip_prefix("-D") {
-                        if !rest.is_empty() {
-                            cli.pp_options
-                                .macro_ops
-                                .push(MacroOp::Define(rest.to_string()));
-                            continue;
-                        }
+                    if let Some(rest) = text.strip_prefix("-D")
+                        && !rest.is_empty()
+                    {
+                        cli.pp_options
+                            .macro_ops
+                            .push(MacroOp::Define(rest.to_string()));
+                        continue;
                     }
-                    if let Some(rest) = text.strip_prefix("-U") {
-                        if !rest.is_empty() {
-                            cli.pp_options
-                                .macro_ops
-                                .push(MacroOp::Undef(rest.to_string()));
-                            continue;
-                        }
+                    if let Some(rest) = text.strip_prefix("-U")
+                        && !rest.is_empty()
+                    {
+                        cli.pp_options
+                            .macro_ops
+                            .push(MacroOp::Undef(rest.to_string()));
+                        continue;
                     }
                     if let Some(rest) = text.strip_prefix("-std=") {
                         cli.pp_options.standard = CStandard::parse(rest)
                             .ok_or_else(|| format!("unsupported C standard: {rest}"))?;
                         continue;
                     }
-                    if let Some(rest) = text.strip_prefix("-l") {
-                        if !rest.is_empty() {
-                            cli.link_args.push(format!("-l{rest}"));
-                            continue;
-                        }
+                    if let Some(rest) = text.strip_prefix("-l")
+                        && !rest.is_empty()
+                    {
+                        cli.link_args.push(format!("-l{rest}"));
+                        continue;
                     }
-                    if let Some(rest) = text.strip_prefix("-L") {
-                        if !rest.is_empty() {
-                            cli.link_args.push(format!("-L{rest}"));
-                            continue;
-                        }
+                    if let Some(rest) = text.strip_prefix("-L")
+                        && !rest.is_empty()
+                    {
+                        cli.link_args.push(format!("-L{rest}"));
+                        continue;
                     }
                     if text.starts_with("-Wl,") {
                         cli.link_args.push(text.clone());
@@ -564,11 +542,11 @@ fn parse_arguments() -> Result<Cli, String> {
                         // build systems can pass their usual spellings.
                         continue;
                     }
-                    if text.starts_with("--target=") {
+                    if let Some(target) = text.strip_prefix("--target=") {
                         if cli.requested_target.is_some() {
                             return Err("target specified more than once".into());
                         }
-                        cli.requested_target = Some(text["--target=".len()..].to_string());
+                        cli.requested_target = Some(target.to_string());
                         continue;
                     }
                     return Err(format!("unsupported option: {text}"));

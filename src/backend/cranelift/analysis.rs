@@ -316,10 +316,10 @@ pub(super) fn readonly_label_tables(
             continue;
         };
         for relocation in &init.relocations {
-            if let RelocTarget::Global(target) = &relocation.target {
-                if candidates.contains(target) {
-                    escaped.insert(*target);
-                }
+            if let RelocTarget::Global(target) = &relocation.target
+                && candidates.contains(target)
+            {
+                escaped.insert(*target);
             }
         }
     }

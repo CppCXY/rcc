@@ -537,12 +537,10 @@ impl Preprocessor<'_> {
                     self.conditional(*kind, &[], None, line, &mut frames, &directory, origin);
                 }
                 Directive::Define(define) => {
-                    if active {
-                        if let Some(definition) = &define.macro_def {
-                            self.state
-                                .macros
-                                .define_shared_at(Arc::new(definition.clone()), 0);
-                        }
+                    if active && let Some(definition) = &define.macro_def {
+                        self.state
+                            .macros
+                            .define_shared_at(Arc::new(definition.clone()), 0);
                     }
                 }
                 Directive::Undef { name: Some(name) } => {

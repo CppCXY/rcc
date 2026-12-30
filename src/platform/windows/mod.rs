@@ -1,5 +1,10 @@
 //! Windows x64 implementation of [`Platform`] (MSVC ABI / UCRT).
 
+#![cfg_attr(
+    not(all(target_os = "windows", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+
 mod disassembler;
 mod environment;
 mod linker;

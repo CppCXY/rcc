@@ -260,7 +260,7 @@ pub(super) fn define_function(
                 } => {
                     let size = u32::try_from(*save_area_size)
                         .map_err(|_| "variadic register-save area is too large".to_string())?;
-                    let alignment = (*save_area_align).max(1).min(16).trailing_zeros() as u8;
+                    let alignment = (*save_area_align).clamp(1, 16).trailing_zeros() as u8;
                     let slot = emitter.builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         size,

@@ -144,7 +144,7 @@ impl Emitter<'_, '_> {
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             u32::try_from(size.max(1)).map_err(|_| "temporary is too large")?,
-            align.max(1).min(16).trailing_zeros() as u8,
+            align.clamp(1, 16).trailing_zeros() as u8,
         ));
         let pointer = self.ptr_ty();
         let address = self.builder.ins().stack_addr(pointer, slot, 0);

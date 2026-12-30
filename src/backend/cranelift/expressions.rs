@@ -229,7 +229,7 @@ impl Emitter<'_, '_> {
                     self.program.types.size_of(ty).ok_or_else(|| {
                         self.frontend.error(at, "conditional has incomplete type")
                     })?;
-                let align = self.program.types.align_of(ty).max(1).min(16);
+                let align = self.program.types.align_of(ty).clamp(1, 16);
                 let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     u32::try_from(size).map_err(|_| "conditional result is too large")?,

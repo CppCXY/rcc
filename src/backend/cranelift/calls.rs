@@ -53,7 +53,7 @@ impl Emitter<'_, '_> {
             direct_name.as_deref(),
         )?;
         let direct_function = direct_function.filter(|function_id| {
-            let eligible = !function_type.variadic
+            !function_type.variadic
                 && plan.variadic_call.is_none()
                 && plan.hidden_arguments.is_empty()
                 && self
@@ -61,8 +61,7 @@ impl Emitter<'_, '_> {
                     .declarations()
                     .get_function_decl(self.functions[*function_id])
                     .signature
-                    == plan.signature;
-            eligible
+                    == plan.signature
         });
         let abi::CallPlan {
             signature: raw_signature,
