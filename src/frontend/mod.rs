@@ -1,7 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use cpp_parser::{
@@ -9,13 +7,15 @@ use cpp_parser::{
     features, lex,
 };
 use cpp_toolchain::{
-    Branch, CompilerFeatureProbe, Directive, DirectiveKind, FeatureProbe, Include, IncludeForm,
-    Lookup, MacroTable, MacroValues, ProbeLanguage, Value,
+    Branch, Directive, DirectiveKind, FeatureProbe, Include, IncludeForm, Lookup, MacroTable,
+    MacroValues, Value,
     cooked::{CookingState, cook_with_search_and_state_and_features, split_a_header_operand},
     expand::Origin,
     token::is_trivia,
 };
-use target_lexicon::{Architecture, Environment, OperatingSystem, Triple};
+
+use crate::gcc::{GccFeatures, is_query_operator, predefined_macros};
+use crate::toolchain::MsvcEnvironment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CStandard {
@@ -113,7 +113,6 @@ struct UnitSpan {
 pub struct Frontend {
     pub tree: CppSyntaxTree,
     pub text: String,
-    pub clang: PathBuf,
     pub warnings: Vec<String>,
     files: Vec<FileInfo>,
     spans: Vec<UnitSpan>,
@@ -121,7 +120,9 @@ pub struct Frontend {
 
 impl Frontend {
     fn span_at(&self, offset: usize) -> Option<UnitSpan> {
-        let index = self.spans.partition_point(|span| span.cooked_start <= offset);
+        let index = self
+            .spans
+            .partition_point(|span| span.cooked_start <= offset);
         self.spans
             .get(index.saturating_sub(1))
             .copied()
@@ -163,42 +164,38 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
 
     let input = std::path::absolute(input)
         .map_err(|error| format!("cannot resolve {}: {error}", input.display()))?;
-    let clang = find_clang()?;
-    check_target(&clang)?;
-
-    let include_flags = build_include_flags(options)?;
-    let discovery = discover_toolchain(&clang, options, &include_flags)?;
-    let mut user_dirs = HashSet::new();
-    for directory in &options.include_dirs {
-        let directory = std::path::absolute(directory).map_err(|error| {
-            format!("cannot resolve include directory {}: {error}", directory.display())
-        })?;
-        user_dirs.insert(path_key(&directory));
-    }
+    let environment = MsvcEnvironment::discover()?;
     let mut search = Vec::new();
     let mut seen_search = HashSet::new();
-    for directory in &discovery.system_include_paths {
-        let absolute = std::path::absolute(directory).unwrap_or_else(|_| directory.clone());
-        let key = path_key(&absolute);
-        if !seen_search.insert(key) {
-            continue;
+    let mut add_search = |directory: &Path, is_system: bool| {
+        let absolute = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
+        if seen_search.insert(path_key(&absolute)) {
+            search.push(SearchDir {
+                path: absolute,
+                is_system,
+            });
         }
-        search.push(SearchDir {
-            path: directory.clone(),
-            is_system: !user_dirs.contains(&path_key(directory)),
-        });
+    };
+    for directory in &options.include_dirs {
+        add_search(directory, false);
+    }
+    for directory in &options.system_include_dirs {
+        add_search(directory, true);
+    }
+    for directory in environment.include_paths() {
+        add_search(directory, true);
     }
     let system_only_paths: Vec<PathBuf> = search
         .iter()
         .filter(|directory| directory.is_system)
         .map(|directory| directory.path.clone())
         .collect();
-    let mut seed_source = String::new();
-    for line in discovery.builtin_lines {
-        seed_source.push_str(&line);
-        seed_source.push('\n');
-    }
+    let mut seed_source = predefined_macros(options.standard.spelling());
     seed_source.push_str("#define _NO_CRT_STDIO_INLINE 1\n");
+    // The MSVC UCRT headers put `__pragma(...)` in some macros (notably the
+    // type-generic math classification helpers). rcc needs no warning pragma;
+    // consuming it leaves the expression that follows it intact.
+    seed_source.push_str("#define __pragma(...)\n");
     for operation in &options.macro_ops {
         match operation {
             MacroOp::Define(definition) => {
@@ -226,17 +223,11 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
         }
     }
 
-    let features = CompilerFeatureProbe::new(
-        clang.clone(),
-        Arc::new(cpp_toolchain::DiskCommands),
-        ProbeLanguage::C,
-        Some(options.standard.spelling().to_string()),
-    );
     let mut preprocessor = Preprocessor {
         search,
         system_paths: system_only_paths,
         state,
-        features,
+        features: Box::new(GccFeatures),
         files: Vec::new(),
         file_ids: HashMap::new(),
         sources: HashMap::new(),
@@ -252,7 +243,10 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
         let forced = std::path::absolute(forced)
             .map_err(|error| format!("cannot resolve {}: {error}", forced.display()))?;
         if !forced.is_file() {
-            return Err(format!("forced include {} does not exist", forced.display()));
+            return Err(format!(
+                "forced include {} does not exist",
+                forced.display()
+            ));
         }
         let is_system = preprocessor.is_under_system_dir(&forced);
         preprocessor.process_file(&forced, None, is_system)?;
@@ -263,7 +257,7 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
     let mut text = preprocessor.text;
     let parser_config = ParserConfig::default()
         .with_language(features::LanguageConfig::new().with_standard(options.standard.features()))
-        .with_dialect(Dialect::ClangCl);
+        .with_dialect(Dialect::Gnu);
     let lexer_config = parser_config.lexer_config();
 
     // `_Pragma` and a few vendor pragmas can survive as text. Strip pragma lines and reject
@@ -329,7 +323,6 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
     Ok(Frontend {
         tree,
         text,
-        clang,
         warnings: preprocessor.warnings,
         files: preprocessor.files,
         spans: preprocessor.spans,
@@ -357,13 +350,16 @@ struct ResolvedInclude {
 
 struct EvalMacros<'a> {
     table: &'a MacroTable,
-    features: &'a CompilerFeatureProbe,
+    features: &'a dyn FeatureProbe,
     search: &'a [SearchDir],
     directory: &'a Path,
 }
 
 impl MacroValues for EvalMacros<'_> {
     fn lookup(&self, name: &str) -> Lookup<'_> {
+        if is_query_operator(name) {
+            return Lookup::DefinedWithoutAValue;
+        }
         self.table
             .get(name)
             .map_or(Lookup::Undefined, Lookup::Defined)
@@ -400,7 +396,7 @@ struct Preprocessor {
     search: Vec<SearchDir>,
     system_paths: Vec<PathBuf>,
     state: CookingState,
-    features: CompilerFeatureProbe,
+    features: Box<dyn FeatureProbe>,
     files: Vec<FileInfo>,
     file_ids: HashMap<String, u32>,
     sources: HashMap<PathBuf, String>,
@@ -462,7 +458,10 @@ impl Preprocessor {
             return Err(format!("include cycle involving {}", canonical.display()));
         }
         if self.stack.len() >= 160 {
-            return Err(format!("include nesting is too deep at {}", canonical.display()));
+            return Err(format!(
+                "include nesting is too deep at {}",
+                canonical.display()
+            ));
         }
         self.stack.push(canonical.clone());
         let result = self.process_file_inner(&canonical, origin, is_system);
@@ -478,7 +477,10 @@ impl Preprocessor {
     ) -> Result<(), String> {
         let source = self.read_source(path)?;
         let file_id = self.intern_file(path, is_system);
-        let directory = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let directory = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let (tokens, _) = lex(&source, &LexerConfig::default());
         let directives = cpp_toolchain::scan_directives(&source, &tokens);
         let mut frames: Vec<IfFrame> = Vec::new();
@@ -489,15 +491,37 @@ impl Preprocessor {
             let line = spanned.line;
             let run_end = first_token_at_or_after(&tokens, run_start, line.start_offset);
             if frame_active(&frames) && run_end > run_start {
-                self.cook_run(path, &source, &directory, file_id, &tokens[run_start..run_end])?;
+                self.cook_run(
+                    path,
+                    &source,
+                    &directory,
+                    file_id,
+                    &tokens[run_start..run_end],
+                )?;
             }
             let active = frame_active(&frames);
             match &spanned.directive {
                 Directive::Conditional { kind, condition } => {
-                    self.conditional(*kind, condition, None, line, &mut frames, &directory, origin);
+                    self.conditional(
+                        *kind,
+                        condition,
+                        None,
+                        line,
+                        &mut frames,
+                        &directory,
+                        origin,
+                    );
                 }
                 Directive::Ifdef { kind, name } => {
-                    self.conditional(*kind, &[], Some(name.clone()), line, &mut frames, &directory, origin);
+                    self.conditional(
+                        *kind,
+                        &[],
+                        Some(name.clone()),
+                        line,
+                        &mut frames,
+                        &directory,
+                        origin,
+                    );
                 }
                 Directive::Marker { kind } => {
                     self.conditional(*kind, &[], None, line, &mut frames, &directory, origin);
@@ -528,7 +552,8 @@ impl Preprocessor {
                         if *kind == DirectiveKind::Error {
                             return Err(format!("{position}: #error {message}"));
                         }
-                        self.warnings.push(format!("{position}: #warning {message}"));
+                        self.warnings
+                            .push(format!("{position}: #warning {message}"));
                     }
                 }
                 Directive::Pragma { tokens } => {
@@ -614,7 +639,7 @@ impl Preprocessor {
         let branch = Branch::new(kind, tokens, name, range);
         let evaluator = EvalMacros {
             table: &self.state.macros,
-            features: &self.features,
+            features: self.features.as_ref(),
             search: &self.search,
             directory,
         };
@@ -668,16 +693,12 @@ impl Preprocessor {
         let definition = self.state.macros.get(spelling)?;
         let evaluator = EvalMacros {
             table: &self.state.macros,
-            features: &self.features,
+            features: self.features.as_ref(),
             search: &self.search,
             directory,
         };
         let expanded = cpp_toolchain::expand(&definition.body.tokens, &evaluator);
-        let text: String = expanded
-            .tokens
-            .iter()
-            .map(|token| token.text())
-            .collect();
+        let text: String = expanded.tokens.iter().map(|token| token.text()).collect();
         let (target, quoted) = split_a_header_operand(&text)?;
         Some((target.to_string(), quoted))
     }
@@ -702,7 +723,7 @@ impl Preprocessor {
             None,
             directory,
             Some(path),
-            Some(&self.features),
+            Some(self.features.as_ref()),
         );
         if cooked.exhausted {
             return Err(format!(
@@ -713,8 +734,8 @@ impl Preprocessor {
         for token in &cooked.tokens {
             let written = token.diagnostic_range();
             let is_source = matches!(token.origin, Origin::Source);
-            let adjacent = is_source
-                && self.previous_source_end == Some((file_id, written.start_offset));
+            let adjacent =
+                is_source && self.previous_source_end == Some((file_id, written.start_offset));
             let spelling = token.text();
             if spelling.is_empty() {
                 continue;
@@ -808,12 +829,7 @@ fn find_include(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn diagnostic(
-    files: &[FileInfo],
-    spans: &[UnitSpan],
-    offset: usize,
-    message: &str,
-) -> String {
+fn diagnostic(files: &[FileInfo], spans: &[UnitSpan], offset: usize, message: &str) -> String {
     let index = spans.partition_point(|span| span.cooked_start <= offset);
     let span = spans
         .get(index.saturating_sub(1))
@@ -831,164 +847,4 @@ fn diagnostic(
         "{}: {message}",
         location(&file.path, &source, span.written_start)
     )
-}
-
-struct Discovery {
-    system_include_paths: Vec<PathBuf>,
-    builtin_lines: Vec<String>,
-}
-
-fn build_include_flags(options: &ParseOptions) -> Result<Vec<String>, String> {
-    let mut flags = Vec::new();
-    for directory in &options.include_dirs {
-        let directory = std::path::absolute(directory).map_err(|error| {
-            format!("cannot resolve include directory {}: {error}", directory.display())
-        })?;
-        flags.push(format!("-I{}", directory.display()));
-    }
-    for directory in &options.system_include_dirs {
-        let directory = std::path::absolute(directory).map_err(|error| {
-            format!("cannot resolve include directory {}: {error}", directory.display())
-        })?;
-        flags.push("-isystem".to_string());
-        flags.push(directory.display().to_string());
-    }
-    Ok(flags)
-}
-
-fn discover_toolchain(
-    clang: &Path,
-    options: &ParseOptions,
-    include_flags: &[String],
-) -> Result<Discovery, String> {
-    let mut command = Command::new(clang);
-    command
-        .arg("-dM")
-        .arg("-E")
-        .arg("-v")
-        .arg("-x")
-        .arg("c")
-        .arg(format!("-std={}", options.standard.spelling()))
-        .args(include_flags)
-        .arg("-")
-        .stdin(Stdio::null());
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot invoke {}: {error}", clang.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(format!(
-            "{} failed while discovering the C toolchain:\n{stderr}",
-            clang.display()
-        ));
-    }
-    let combined = format!("{stderr}\n{stdout}");
-    let system_include_paths = cpp_toolchain::parse_search_list(&combined);
-    if system_include_paths.is_empty() {
-        return Err(format!(
-            "{} did not report any system include directories",
-            clang.display()
-        ));
-    }
-    let builtin_lines = stdout
-        .lines()
-        .filter(|line| line.starts_with("#define "))
-        .map(str::to_string)
-        .collect();
-    Ok(Discovery {
-        system_include_paths,
-        builtin_lines,
-    })
-}
-
-pub fn find_clang() -> Result<PathBuf, String> {
-    if let Some(named) = std::env::var_os("RCC_CLANG") {
-        return resolve_executable(&named)
-            .ok_or_else(|| format!("RCC_CLANG does not name a usable executable: {named:?}"));
-    }
-    if let Some(path) = resolve_executable(OsStr::new("clang")) {
-        return Ok(path);
-    }
-    for name in ["ProgramFiles", "ProgramW6432"] {
-        if let Some(root) = std::env::var_os(name) {
-            let candidate = PathBuf::from(root)
-                .join("LLVM")
-                .join("bin")
-                .join("clang.exe");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err("Clang not found; install Clang or set RCC_CLANG to clang.exe".into())
-}
-
-/// Locate an LLVM helper tool beside the clang executable, falling back to PATH.
-pub fn clang_path_for_tool(clang: &Path, tool: &str) -> PathBuf {
-    let file = if cfg!(windows) {
-        format!("{tool}.exe")
-    } else {
-        tool.to_string()
-    };
-    if let Some(directory) = clang.parent() {
-        let candidate = directory.join(&file);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from(file)
-}
-
-fn resolve_executable(name: &OsStr) -> Option<PathBuf> {
-    let path = PathBuf::from(name);
-    if path.components().count() > 1 || path.is_absolute() {
-        return path
-            .is_file()
-            .then(|| std::path::absolute(path).ok())
-            .flatten();
-    }
-    let paths = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&paths) {
-        let candidate = directory.join(&path);
-        if candidate.is_file() {
-            return std::path::absolute(candidate).ok();
-        }
-        if path.extension().is_none() {
-            let candidate = directory.join(&path).with_extension("exe");
-            if candidate.is_file() {
-                return std::path::absolute(candidate).ok();
-            }
-        }
-    }
-    None
-}
-
-fn check_target(clang: &Path) -> Result<(), String> {
-    let result = Command::new(clang)
-        .arg("-dumpmachine")
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", clang.display()))?;
-    if !result.status.success() {
-        return Err(format!(
-            "{} -dumpmachine failed: {}",
-            clang.display(),
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    let target = std::str::from_utf8(&result.stdout)
-        .map_err(|error| format!("invalid compiler target: {error}"))?
-        .trim();
-    let triple: Triple = target
-        .parse()
-        .map_err(|error| format!("invalid Clang target {target:?}: {error}"))?;
-    if triple.architecture != Architecture::X86_64
-        || triple.operating_system != OperatingSystem::Windows
-        || triple.environment != Environment::Msvc
-    {
-        return Err(format!(
-            "Clang target {target} is unsupported; expected x86_64-pc-windows-msvc"
-        ));
-    }
-    Ok(())
 }

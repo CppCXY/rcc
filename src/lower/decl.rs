@@ -519,6 +519,17 @@ impl Lowerer<'_> {
                 CppKind::Syntax(K::NamedType) => {
                     let name = node_identifier(&node)
                         .ok_or_else(|| self.error(&node, "invalid type name"))?;
+                    // In GNU parser mode cpp_parser classifies MSVC-style
+                    // integer keywords as named types. Treat them as specifiers
+                    // so `typedef unsigned __int64 size_t;` from the Windows
+                    // headers lowers to the intended builtin type.
+                    if matches!(
+                        name.as_str(),
+                        "__int8" | "__int16" | "__int32" | "__int64" | "__int128"
+                    ) {
+                        builtins.push(name);
+                        continue;
+                    }
                     let ty = match tag_kind.as_deref() {
                         Some("struct") => {
                             let id = self.tag_reference(&name, false, &node)?;

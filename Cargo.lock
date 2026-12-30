@@ -640,7 +640,6 @@ dependencies = [
  "cranelift-module",
  "cranelift-object",
  "object",
- "target-lexicon",
  "tempfile",
 ]
 

@@ -5,28 +5,6 @@ use std::process::{Command, Output};
 
 use object::{Object, ObjectSection};
 
-fn clang() -> std::ffi::OsString {
-    if let Some(path) = std::env::var_os("RCC_CLANG") {
-        return path;
-    }
-    if Command::new("clang")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        return "clang".into();
-    }
-    for variable in ["ProgramFiles", "ProgramW6432"] {
-        if let Some(root) = std::env::var_os(variable) {
-            let path = Path::new(&root).join("LLVM").join("bin").join("clang.exe");
-            if path.is_file() {
-                return path.into_os_string();
-            }
-        }
-    }
-    panic!("Clang not found");
-}
-
 fn compile(source: &Path, output: &Path, object_only: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rcc"));
     command.arg(source).arg("-o").arg(output);
@@ -200,17 +178,8 @@ fn windows_unwinder_walks_generated_functions() {
     std::fs::write(&helper, include_str!("unwind_helper.c")).unwrap();
     success(&compile(&source, &object, true));
 
-    let compiler = clang();
-    let helper_result = Command::new(&compiler)
-        .arg("-c")
-        .arg(&helper)
-        .arg("-o")
-        .arg(&helper_object)
-        .output()
-        .unwrap();
-    success(&helper_result);
-    let link_result = Command::new(compiler)
-        .arg("-fuse-ld=link")
+    success(&compile(&helper, &helper_object, true));
+    let link_result = Command::new(env!("CARGO_BIN_EXE_rcc"))
         .arg(&object)
         .arg(&helper_object)
         .arg("-o")
@@ -303,7 +272,7 @@ int main(void)
 }
 
 #[test]
-fn supports_gcc_and_clang_style_driver_options() {
+fn supports_gcc_style_driver_options() {
     let dir = tempfile::tempdir().unwrap();
     let include = dir.path().join("include");
     std::fs::create_dir_all(&include).unwrap();
@@ -486,4 +455,119 @@ fn handles_deep_left_associative_expressions() {
     success(&result);
     let run = Command::new(executable).output().unwrap();
     assert_eq!(run.status.code(), Some(terms as i32));
+}
+
+#[test]
+fn emulates_the_gcc_predefined_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("macros.c");
+    let executable = dir.path().join("macros.exe");
+    std::fs::write(
+        &source,
+        r#"#include <stdio.h>
+#if !defined(__GNUC__) || __GNUC__ != 15 || __GNUC_MINOR__ != 1
+#error unexpected GCC identity
+#endif
+#if !defined(_WIN32) || !defined(_WIN64) || !defined(__x86_64__)
+#error unexpected target environment
+#endif
+#if __STDC_VERSION__ != 201710L || __SIZEOF_POINTER__ != 8
+#error unexpected C or data model
+#endif
+#if defined(_MSC_VER)
+#error rcc must not identify itself as MSVC
+#endif
+#if !defined(__has_builtin) || !defined(__has_include)
+#error GCC query operators should be visible to defined()
+#endif
+#if __has_builtin(__builtin_expect) != 1
+#error builtin_expect should be advertised
+#endif
+#if __has_builtin(__builtin_unreachable) != 0
+#error unimplemented builtins must not be advertised
+#endif
+#if __has_attribute(unused) != 1 || __has_attribute(aligned) != 0
+#error attribute queries do not match the implemented subset
+#endif
+#if !__has_include(<stdio.h>) || __has_include(<definitely_missing_rcc_header.h>)
+#error __has_include did not consult the discovered system headers
+#endif
+#define STORED_BUILTIN_QUERY __has_builtin(__builtin_expect)
+#define STORED_INCLUDE_QUERY __has_include(<stdio.h>)
+#if !STORED_BUILTIN_QUERY || !STORED_INCLUDE_QUERY
+#error query results stored in macros lost the operator semantics
+#endif
+int main(void)
+{
+    printf("gcc=%d minor=%d pointer_width=%d host_bits=%d\n",
+           __GNUC__, __GNUC_MINOR__, __SIZEOF_POINTER__, (int)sizeof(void *));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let result = compile(&source, &executable, false);
+    success(&result);
+    let run = Command::new(executable).output().unwrap();
+    success(&run);
+    assert_eq!(
+        run.stdout,
+        b"gcc=15 minor=1 pointer_width=8 host_bits=8\r\n"
+    );
+}
+
+#[test]
+fn works_without_any_compiler_on_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty-path");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let source = dir.path().join("isolated.c");
+    let executable = dir.path().join("isolated.exe");
+    std::fs::write(
+        &source,
+        "#include <stdio.h>\nint main(void) { printf(\"no external compiler\\n\"); return 0; }\n",
+    )
+    .unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .env("PATH", &empty_path)
+        .env_remove("CC")
+        .env_remove("CXX")
+        .env_remove("RCC_LINKER")
+        .env_remove("RCC_DUMPBIN")
+        .output()
+        .unwrap();
+    success(&result);
+    let run = Command::new(&executable).output().unwrap();
+    success(&run);
+    assert_eq!(run.stdout, b"no external compiler\r\n");
+}
+
+#[test]
+fn emits_disassembly_without_llvm_or_clang_on_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty-path");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let source = dir.path().join("listing.c");
+    let listing = dir.path().join("listing.s");
+    std::fs::write(&source, "int add(int a, int b) { return a + b; }\n").unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-S")
+        .arg(&source)
+        .arg("-o")
+        .arg(&listing)
+        .env("PATH", &empty_path)
+        .env_remove("RCC_LINKER")
+        .env_remove("RCC_DUMPBIN")
+        .output()
+        .unwrap();
+    success(&result);
+    let text = std::fs::read_to_string(listing).unwrap();
+    assert!(text.contains("disassembly listing"), "{text}");
+    assert!(text.contains("COFF OBJECT"), "{text}");
+    assert!(text.contains("add"), "{text}");
 }

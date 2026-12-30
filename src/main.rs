@@ -1,8 +1,11 @@
 mod backend;
 mod driver;
 mod frontend;
+mod gcc;
 mod ir;
+mod linker;
 mod lower;
+mod toolchain;
 
 fn main() -> std::process::ExitCode {
     // Parsing and lowering walk the syntax tree recursively even though the

@@ -1,6 +1,4 @@
-//! GCC/Clang-style command-line driver.
-
-mod link;
+//! GCC-style command-line driver.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -8,7 +6,9 @@ use std::process::{Command, ExitCode};
 use crate::backend::{self, Backend, Options as BackendOptions};
 use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
 use crate::ir;
+use crate::linker;
 use crate::lower;
+use crate::toolchain::MsvcEnvironment;
 
 const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
 
@@ -17,7 +17,7 @@ usage: rcc [options] file...
 
 Modes:
   -E                 preprocess only, write to stdout or -o
-  -S                 emit assembly listing
+  -S                 emit a disassembly listing
   -c                 compile and assemble sources, do not link
   -fsyntax-only      parse and type-check only
   -o <file>          write output to <file>
@@ -36,12 +36,15 @@ Preprocessor and language:
   -O0/-O1/-O2/-O3/-Os/-Oz/-Og  optimization level
   -g                            accepted (debug info is not emitted yet)
   -Wall/-Wextra/-Werror/-w      diagnostic policy
-  -f<flag>                      accepted for GCC/Clang compatibility
-  -m64                          target x86-64 Windows MSVC
+  -f<flag>                      accepted for GCC compatibility
+  -m64                          target Windows x86-64 (MSVC ABI)
   -h, --help, --version
 
 Environment:
-  RCC_CLANG may name the clang.exe used for headers and linking.";
+  RCC_LINKER may name link.exe or lld-link.exe; RCC_DUMPBIN may name dumpbin.exe.
+  Headers and library directories are located through cpp_toolchain; rcc finds
+  the linker itself in the installed Visual Studio toolset. No C compiler is
+  invoked.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Source,
@@ -137,12 +140,18 @@ fn run() -> Result<(), String> {
     if cli.preprocess_only {
         return preprocess_only(&cli, &sources);
     }
-    if cli.inputs.iter().any(|input| input.kind == InputKind::Object)
+    if cli
+        .inputs
+        .iter()
+        .any(|input| input.kind == InputKind::Object)
         && (cli.compile_only || cli.assemble_only || cli.syntax_only)
     {
         return Err("linker inputs cannot be combined with -c, -S or -fsyntax-only".into());
     }
-    if (cli.compile_only || cli.assemble_only || cli.syntax_only) && cli.output.is_some() && sources.len() > 1 {
+    if (cli.compile_only || cli.assemble_only || cli.syntax_only)
+        && cli.output.is_some()
+        && sources.len() > 1
+    {
         return Err("cannot specify -o with multiple input files in this mode".into());
     }
     if sources.is_empty() && !cli.compile_only && !cli.assemble_only && !cli.syntax_only {
@@ -177,7 +186,11 @@ fn run() -> Result<(), String> {
                 Some(output) => output.clone(),
                 None => default_compile_output(&input.path, "s"),
             };
-            write_assembly(&frontend, &object, &output, &temporary.path().join(format!("unit-{index}.obj")))?;
+            write_assembly(
+                &object,
+                &output,
+                &temporary.path().join(format!("unit-{index}.obj")),
+            )?;
             continue;
         }
         let object_path = temporary.path().join(format!("unit-{index}.obj"));
@@ -192,15 +205,13 @@ fn run() -> Result<(), String> {
     let mut link_inputs = compiled_objects;
     link_inputs.extend(objects.iter().map(|input| input.path.clone()));
     let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
-    let clang = frontend::find_clang()?;
-    link::link(&clang, &link_inputs, &output, &cli.link_args)
+    linker::link(&link_inputs, &output, &cli.link_args)
 }
 
 fn link_only(cli: &Cli, objects: &[&Input]) -> Result<(), String> {
     let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
-    let clang = frontend::find_clang()?;
     let inputs: Vec<_> = objects.iter().map(|input| input.path.clone()).collect();
-    link::link(&clang, &inputs, &output, &cli.link_args)
+    linker::link(&inputs, &output, &cli.link_args)
 }
 
 fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program), String> {
@@ -222,7 +233,11 @@ fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program),
     }
     let program = lower::lower(&frontend)?;
     if trace {
-        eprintln!("rcc-trace: lowered {} expressions, {} statements", program.exprs.len(), program.stmts.len());
+        eprintln!(
+            "rcc-trace: lowered {} expressions, {} statements",
+            program.exprs.len(),
+            program.stmts.len()
+        );
     }
     Ok((frontend, program))
 }
@@ -268,27 +283,26 @@ fn default_compile_output(input: &Path, extension: &str) -> PathBuf {
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(format!("output directory {} does not exist", parent.display()));
+            return Err(format!(
+                "output directory {} does not exist",
+                parent.display()
+            ));
         }
     }
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-fn write_assembly(
-    frontend: &frontend::Frontend,
-    object: &[u8],
-    output: &Path,
-    temporary_object: &Path,
-) -> Result<(), String> {
+fn write_assembly(object: &[u8], output: &Path, temporary_object: &Path) -> Result<(), String> {
     std::fs::write(temporary_object, object)
         .map_err(|error| format!("cannot write temporary object: {error}"))?;
-    let objdump = frontend::clang_path_for_tool(&frontend.clang, "llvm-objdump");
-    let result = Command::new(&objdump)
-        .arg("-d")
-        .arg("--no-show-raw-insn")
+    let environment = MsvcEnvironment::discover()?;
+    let dumpbin = environment.disassembler()?;
+    let result = Command::new(&dumpbin)
+        .arg("/NOLOGO")
+        .arg("/DISASM")
         .arg(temporary_object)
         .output()
-        .map_err(|error| format!("cannot run {} for -S: {error}", objdump.display()))?;
+        .map_err(|error| format!("cannot run {} for -S: {error}", dumpbin.display()))?;
     if !result.status.success() {
         return Err(format!(
             "-S failed: {}",
@@ -296,7 +310,7 @@ fn write_assembly(
         ));
     }
     let mut text = format!(
-        "; rcc assembly listing generated from the rcc-emitted object\n; target: x86_64-pc-windows-msvc\n"
+        "; rcc disassembly listing generated from the rcc-emitted object\n; target: x86_64-pc-windows-msvc\n"
     );
     text.push_str(&String::from_utf8_lossy(&result.stdout));
     write_output(output, text.as_bytes())
@@ -401,19 +415,23 @@ fn parse_arguments() -> Result<Cli, String> {
                     }
                     if let Some(rest) = text.strip_prefix("-D") {
                         if !rest.is_empty() {
-                            cli.pp_options.macro_ops.push(MacroOp::Define(rest.to_string()));
+                            cli.pp_options
+                                .macro_ops
+                                .push(MacroOp::Define(rest.to_string()));
                             continue;
                         }
                     }
                     if let Some(rest) = text.strip_prefix("-U") {
                         if !rest.is_empty() {
-                            cli.pp_options.macro_ops.push(MacroOp::Undef(rest.to_string()));
+                            cli.pp_options
+                                .macro_ops
+                                .push(MacroOp::Undef(rest.to_string()));
                             continue;
                         }
                     }
                     if let Some(rest) = text.strip_prefix("-std=") {
-                        cli.pp_options.standard =
-                            CStandard::parse(rest).ok_or_else(|| format!("unsupported C standard: {rest}"))?;
+                        cli.pp_options.standard = CStandard::parse(rest)
+                            .ok_or_else(|| format!("unsupported C standard: {rest}"))?;
                         continue;
                     }
                     if let Some(rest) = text.strip_prefix("-l") {
@@ -442,14 +460,15 @@ fn parse_arguments() -> Result<Cli, String> {
                         continue;
                     }
                     if text.starts_with("-f") {
-                        // GCC/Clang compatibility switches that do not change the
+                        // GCC compatibility switches that do not change the
                         // supported object model. Unknown -f flags are accepted so
                         // build systems can pass their usual spellings.
                         continue;
                     }
                     if text.starts_with("--target=") {
                         let target = &text["--target=".len()..];
-                        if target != "x86_64-pc-windows-msvc" && target != "x86_64-w64-windows-gnu" {
+                        if target != "x86_64-pc-windows-msvc" && target != "x86_64-w64-windows-gnu"
+                        {
                             return Err(format!("unsupported target: {target}"));
                         }
                         continue;
@@ -458,8 +477,8 @@ fn parse_arguments() -> Result<Cli, String> {
                 }
             }
             if let Some(rest) = text.strip_prefix("-std=") {
-                cli.pp_options.standard =
-                    CStandard::parse(rest).ok_or_else(|| format!("unsupported C standard: {rest}"))?;
+                cli.pp_options.standard = CStandard::parse(rest)
+                    .ok_or_else(|| format!("unsupported C standard: {rest}"))?;
             }
             continue;
         }

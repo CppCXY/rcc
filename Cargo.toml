@@ -11,5 +11,4 @@ cranelift-frontend = "0.139.1"
 cranelift-module = "0.139.1"
 cranelift-object = "0.139.1"
 object = { version = "0.40.0", default-features = false, features = ["read", "write"] }
-target-lexicon = "0.13.6"
 tempfile = "3"
