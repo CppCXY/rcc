@@ -90,6 +90,18 @@ impl Lowerer<'_> {
                     let ty = self.int_ty();
                     return Ok(self.add_expr(ExprKind::Int(0), ty, at));
                 }
+                CppKind::Token(Tok::UserDefinedLiteral) => {
+                    let lower = token.text().to_ascii_lowercase();
+                    if ["i8", "i16", "i32", "i64", "ui8", "ui16", "ui32", "ui64"]
+                        .iter()
+                        .any(|suffix| lower.ends_with(suffix))
+                    {
+                        let (value, kind) =
+                            parse_int_literal(token.text()).map_err(|e| self.error(node, e))?;
+                        let ty = self.program.types.intern(kind);
+                        return Ok(self.add_expr(ExprKind::Int(value), ty, at));
+                    }
+                }
                 _ => {}
             }
         }
@@ -139,6 +151,23 @@ impl Lowerer<'_> {
                 name: name.to_string(),
                 ty,
                 parameters: Vec::new(),
+                variadic_list: None,
+                body: None,
+                is_static: false,
+                offset: at_offset,
+            });
+            self.symbols.insert(name.to_string(), Symbol::Function(id));
+            return Ok(self.add_expr(ExprKind::Function(id), ty, at_offset));
+        }
+        if let Some(alias) = self.platform.inline_crt_alias(name)
+            && let Some(ty) = self.system_functions.get(alias).copied()
+        {
+            let id = self.program.functions.len();
+            self.program.functions.push(crate::ir::Function {
+                name: alias.to_string(),
+                ty,
+                parameters: Vec::new(),
+                variadic_list: None,
                 body: None,
                 is_static: false,
                 offset: at_offset,
@@ -309,10 +338,51 @@ impl Lowerer<'_> {
         let right_node = parts
             .next()
             .ok_or_else(|| self.error(node, "missing right operand"))?;
-        let op_token = direct_tokens(node)
-            .find(|token| !is_trivia(token))
-            .ok_or_else(|| self.error(node, "missing binary operator"))?;
-        let op = op_token.kind();
+        let operator_tokens: Vec<_> = direct_tokens(node)
+            .filter(|token| !is_trivia(token))
+            .collect();
+        let touches = |left: &cpp_parser::CppSyntaxToken, right: &cpp_parser::CppSyntaxToken| {
+            left.text_range().end() == right.text_range().start()
+        };
+        let op = match operator_tokens.as_slice() {
+            [token] => token.kind(),
+            [first, second]
+                if first.kind() == CppKind::Token(Tok::Greater)
+                    && second.kind() == CppKind::Token(Tok::Greater)
+                    && touches(first, second) =>
+            {
+                CppKind::Token(Tok::RightShift)
+            }
+            [first, second]
+                if first.kind() == CppKind::Token(Tok::Greater)
+                    && second.kind() == CppKind::Token(Tok::Assign)
+                    && touches(first, second) =>
+            {
+                CppKind::Token(Tok::GreaterEqual)
+            }
+            [first, second, third]
+                if first.kind() == CppKind::Token(Tok::Greater)
+                    && second.kind() == CppKind::Token(Tok::Greater)
+                    && third.kind() == CppKind::Token(Tok::Assign)
+                    && touches(first, second)
+                    && touches(second, third) =>
+            {
+                CppKind::Token(Tok::RightShiftAssign)
+            }
+            [] => return Err(self.error(node, "missing binary operator")),
+            _ => {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "unsupported binary operator {}",
+                        operator_tokens
+                            .iter()
+                            .map(|token| token.text())
+                            .collect::<String>()
+                    ),
+                ));
+            }
+        };
         let at = offset(node);
 
         if op == CppKind::Token(Tok::Assign) {
@@ -600,7 +670,13 @@ impl Lowerer<'_> {
             _ => {
                 return Err(self.error(
                     node,
-                    format!("unsupported binary operator {}", op_token.text()),
+                    format!(
+                        "unsupported binary operator {}",
+                        operator_tokens
+                            .iter()
+                            .map(|token| token.text())
+                            .collect::<String>()
+                    ),
                 ));
             }
         };
@@ -849,6 +925,11 @@ impl Lowerer<'_> {
         if let Some(name) = builtin_callee_name(&callee_node) {
             return self.builtin_call(&name, &arguments, node);
         }
+        if matches!(callee_node.kind(), CppKind::Syntax(K::IdentifierExpr))
+            && super::identifier(&callee_node).as_deref() == Some("__va_start")
+        {
+            return self.va_start_call(&arguments, node);
+        }
         let callee = self.expression(&callee_node)?;
         let callee = self.rvalue(callee);
         let callee_ty = self.ty_of(callee);
@@ -912,6 +993,43 @@ impl Lowerer<'_> {
                 arguments: lowered,
             },
             function_type.result,
+            offset(node),
+        ))
+    }
+
+    fn va_start_call(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let Some(first) = arguments.first() else {
+            return Err(self.error(node, "__va_start expects an argument"));
+        };
+        let list_pointer = self.expression(first)?;
+        let list_pointer = self.rvalue(list_pointer);
+        let list_pointer_ty = self.ty_of(list_pointer);
+        let TypeKind::Pointer(list_ty) = self.program.types.kind(list_pointer_ty).clone() else {
+            return Err(self.error(first, "__va_start expects the address of a va_list"));
+        };
+        let hidden = self
+            .current
+            .as_ref()
+            .and_then(|state| self.program.functions[state.function].variadic_list)
+            .ok_or_else(|| self.error(node, "__va_start outside a variadic function"))?;
+        let hidden_ty = self.program.locals[hidden].ty;
+        if list_ty != hidden_ty {
+            return Err(self.error(node, "__va_start va_list type does not match its caller"));
+        }
+        let target = self.add_expr(ExprKind::Deref(list_pointer), list_ty, offset(first));
+        let value = self.add_expr(ExprKind::Local(hidden), hidden_ty, offset(node));
+        Ok(self.add_expr(
+            ExprKind::Assign {
+                op: None,
+                op_ty: list_ty,
+                target,
+                value,
+            },
+            list_ty,
             offset(node),
         ))
     }
@@ -1033,7 +1151,13 @@ impl Lowerer<'_> {
         &self,
         arguments: &[CppSyntaxNode],
         node: &CppSyntaxNode,
-    ) -> Result<(Vec<cpp_parser::CppSyntaxToken>, Vec<cpp_parser::CppSyntaxToken>), String> {
+    ) -> Result<
+        (
+            Vec<cpp_parser::CppSyntaxToken>,
+            Vec<cpp_parser::CppSyntaxToken>,
+        ),
+        String,
+    > {
         if arguments.len() == 2 {
             let type_tokens = all_tokens(&arguments[0])
                 .filter(|token| !is_trivia(token))
@@ -1095,13 +1219,10 @@ impl Lowerer<'_> {
             if words.len() != 2 {
                 return Err(self.error(node, "invalid record type in __builtin_offsetof"));
             }
-            let record = self.lookup_tag(words[1]).ok_or_else(|| {
-                self.error(node, format!("unknown record type {}", words[1]))
-            })?;
-            return Ok(self
-                .program
-                .types
-                .record_type(record, words[0] == "union"));
+            let record = self
+                .lookup_tag(words[1])
+                .ok_or_else(|| self.error(node, format!("unknown record type {}", words[1])))?;
+            return Ok(self.program.types.record_type(record, words[0] == "union"));
         }
         if words.len() == 1
             && let Some(ty) = self.lookup_typedef(words[0])
@@ -1129,7 +1250,9 @@ impl Lowerer<'_> {
             if expect_member {
                 let token = &tokens[index];
                 if token.kind() != CppKind::Token(Tok::Identifier) {
-                    return Err(self.error(node, "unsupported __builtin_offsetof member designator"));
+                    return Err(
+                        self.error(node, "unsupported __builtin_offsetof member designator")
+                    );
                 }
                 let field = self.program.types.field(ty, token.text()).ok_or_else(|| {
                     self.error(
@@ -1171,10 +1294,8 @@ impl Lowerer<'_> {
                         .map_err(|message| self.error(node, message))?;
                     let TypeKind::Array(element, length) = self.program.types.kind(ty).clone()
                     else {
-                        return Err(self.error(
-                            node,
-                            "__builtin_offsetof array index on a non-array member",
-                        ));
+                        return Err(self
+                            .error(node, "__builtin_offsetof array index on a non-array member"));
                     };
                     let value = usize::try_from(value)
                         .map_err(|_| self.error(node, "offsetof array index is too large"))?;
@@ -1196,7 +1317,9 @@ impl Lowerer<'_> {
                     index += 1;
                 }
                 _ => {
-                    return Err(self.error(node, "unsupported __builtin_offsetof member designator"));
+                    return Err(
+                        self.error(node, "unsupported __builtin_offsetof member designator")
+                    );
                 }
             }
         }

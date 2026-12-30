@@ -76,6 +76,8 @@ pub struct Function {
     /// Always a `TypeKind::Function` in the arena.
     pub ty: TypeId,
     pub parameters: Vec<LocalId>,
+    /// Hidden local receiving the pointer to the caller-built variadic argument slots.
+    pub variadic_list: Option<LocalId>,
     pub body: Option<StmtId>,
     pub is_static: bool,
     pub offset: usize,
@@ -247,5 +249,4 @@ impl Program {
     pub fn stmt(&self, id: StmtId) -> &Stmt {
         &self.stmts[id as usize]
     }
-
 }

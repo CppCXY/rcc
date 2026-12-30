@@ -195,12 +195,31 @@ pub(super) fn parse_int_literal(text: &str) -> Result<(i128, TypeKind), String> 
         .chars()
         .filter(|character| *character != '\'')
         .collect();
-    let bytes = cleaned.as_bytes();
+    let lowered = cleaned.to_ascii_lowercase();
+    let mut literal = cleaned.as_str();
+    let mut microsoft_kind = None;
+    for (suffix, kind) in [
+        ("ui64", TypeKind::ULongLong),
+        ("i64", TypeKind::LongLong),
+        ("ui32", TypeKind::UInt),
+        ("i32", TypeKind::Int),
+        ("ui16", TypeKind::UShort),
+        ("i16", TypeKind::Short),
+        ("ui8", TypeKind::UChar),
+        ("i8", TypeKind::SChar),
+    ] {
+        if lowered.ends_with(suffix) {
+            microsoft_kind = Some(kind);
+            literal = &cleaned[..cleaned.len() - suffix.len()];
+            break;
+        }
+    }
+    let bytes = literal.as_bytes();
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
         end -= 1;
     }
-    let suffix = &cleaned[end..];
+    let suffix = &literal[end..];
     if suffix.chars().filter(|c| matches!(c, 'u' | 'U')).count() > 1
         || suffix.chars().filter(|c| matches!(c, 'l' | 'L')).count() > 2
     {
@@ -208,14 +227,24 @@ pub(super) fn parse_int_literal(text: &str) -> Result<(i128, TypeKind), String> 
     }
     let has_unsigned = suffix.chars().any(|c| matches!(c, 'u' | 'U'));
     let long_count = suffix.chars().filter(|c| matches!(c, 'l' | 'L')).count();
-    let digits = &cleaned[..end];
+    let digits = &literal[..end];
     if digits.is_empty() {
         return Err(format!("invalid integer literal {text}"));
     }
-    let value = cpp_toolchain::condition::parse_integer(&cleaned)
+    let value = cpp_toolchain::condition::parse_integer(literal)
         .ok_or_else(|| format!("invalid integer literal {text}"))?;
     if value < 0 || value > u64::MAX as i128 {
         return Err(format!("integer literal out of range: {text}"));
+    }
+    if let Some(kind) = microsoft_kind {
+        let kind = match kind {
+            TypeKind::LongLong if value > i64::MAX as i128 => TypeKind::ULongLong,
+            TypeKind::Int if value > i32::MAX as i128 => TypeKind::UInt,
+            TypeKind::Short if value > i16::MAX as i128 => TypeKind::UShort,
+            TypeKind::SChar if value > i8::MAX as i128 => TypeKind::UChar,
+            kind => kind,
+        };
+        return Ok((value, kind));
     }
     let decimal = !(digits.starts_with("0x")
         || digits.starts_with("0X")

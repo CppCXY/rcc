@@ -73,6 +73,13 @@ impl Lowerer<'_> {
     }
 
     fn system_declaration(&mut self, node: &CppSyntaxNode) {
+        let was_system = self.in_system_declaration;
+        self.in_system_declaration = true;
+        self.system_declaration_inner(node);
+        self.in_system_declaration = was_system;
+    }
+
+    fn system_declaration_inner(&mut self, node: &CppSyntaxNode) {
         match node.kind() {
             CppKind::Syntax(K::TypedefDecl) => {
                 let _ = self.typedef_declaration(node);
@@ -190,6 +197,7 @@ impl Lowerer<'_> {
                 .ok_or_else(|| self.error(init, "missing function declarator"))?;
             let (name, ty) = self.declarator_type(&declarator, base)?;
             let name = name.ok_or_else(|| self.error(&declarator, "function needs a name"))?;
+            let ty = self.user_function_type(&name, ty);
             if !self.program.types.is_function(ty) {
                 return Err(self.error(&declarator, "only a function can have a body"));
             }
@@ -204,8 +212,8 @@ impl Lowerer<'_> {
             let TypeKind::Function(function_type) = self.program.types.kind(ty).clone() else {
                 unreachable!();
             };
-            if variadic || function_type.variadic {
-                return Err(self.error(node, "variadic function definitions are not supported"));
+            if variadic != function_type.variadic {
+                return Err(self.error(node, "inconsistent variadic function type"));
             }
             if parameter_types != function_type.parameters {
                 return Err(self.error(node, "inconsistent function parameter types"));
@@ -275,6 +283,24 @@ impl Lowerer<'_> {
         }
 
         self.scopes.push(Scope::default());
+        if function_type.variadic && !function_type.internal_variadic_abi {
+            return Err(self.error(
+                node,
+                "variadic definition does not have an internally callable type",
+            ));
+        }
+        self.program.functions[id].variadic_list = function_type.internal_variadic_abi.then(|| {
+            let char_ty = self.program.types.primitive(TypeKind::Char);
+            let ty = self.program.types.pointer_to(char_ty);
+            let local = self.program.locals.len();
+            self.program.locals.push(Local {
+                name: "__rcc_va_list".to_string(),
+                ty,
+                storage: LocalStorage::Stack,
+                offset: offset(node),
+            });
+            local
+        });
         let mut locals = Vec::new();
         for (parameter, local_name) in function_type.parameters.iter().zip(parameter_names) {
             let local_name = local_name.expect("checked above");
@@ -338,6 +364,7 @@ impl Lowerer<'_> {
         at: usize,
         definition: bool,
     ) -> Result<FunctionId, String> {
+        let ty = self.user_function_type(name, ty);
         if !self.program.types.is_function(ty) {
             return Err(self.frontend.error(at, format!("{name} is not a function")));
         }
@@ -377,12 +404,38 @@ impl Lowerer<'_> {
             name: name.to_string(),
             ty,
             parameters: Vec::new(),
+            variadic_list: None,
             body: None,
             is_static,
             offset: at,
         });
         self.symbols.insert(name.to_string(), Symbol::Function(id));
         Ok(id)
+    }
+
+    /// A redeclaration of a function already known from a system header must
+    /// keep the system ABI. The frequent case is a translation unit repeating
+    /// `extern int printf(const char *, ...);` after including `<stdio.h>`;
+    /// its variadic type was built in user (internal-ABI) context, but the
+    /// declaration must match the CRT's native variadic entry point.
+    fn user_function_type(&mut self, name: &str, ty: TypeId) -> TypeId {
+        let Some(&known_ty) = self.system_functions.get(name) else {
+            return ty;
+        };
+        let (TypeKind::Function(requested), TypeKind::Function(known)) = (
+            self.program.types.kind(ty).clone(),
+            self.program.types.kind(known_ty).clone(),
+        ) else {
+            return ty;
+        };
+        if requested.result == known.result
+            && requested.parameters == known.parameters
+            && requested.variadic == known.variadic
+        {
+            known_ty
+        } else {
+            ty
+        }
     }
 
     pub(super) fn declare_global(
@@ -723,6 +776,13 @@ impl Lowerer<'_> {
         };
         let fields = self.record_fields(&body)?;
         self.program.types.records[id].fields = fields;
+        if let Some(alignment) = record_declared_alignment(node) {
+            if !alignment.is_power_of_two() {
+                return Err(self.error(node, "record alignment must be a power of two"));
+            }
+            let record_align = &mut self.program.types.records[id].align;
+            *record_align = (*record_align).max(alignment);
+        }
         self.program
             .types
             .finish_record(id)
@@ -980,6 +1040,7 @@ impl Lowerer<'_> {
                     result: base,
                     parameters,
                     variadic,
+                    internal_variadic_abi: variadic && !self.in_system_declaration,
                 }))
             }
             _ => Ok(base),
@@ -1056,6 +1117,35 @@ impl Lowerer<'_> {
         }
         Ok((types, names, variadic))
     }
+}
+
+/// Read `__declspec(align(N))` from the part of a record definition before its body.
+fn record_declared_alignment(node: &CppSyntaxNode) -> Option<usize> {
+    let mut tokens = Vec::new();
+    for element in node.children_with_tokens() {
+        if element
+            .as_node()
+            .is_some_and(|child| is_kind(child, K::ClassBody))
+        {
+            break;
+        }
+        if let Some(token) = element.as_token() {
+            if !is_trivia(token) {
+                tokens.push(token.clone());
+            }
+        } else if let Some(child) = element.as_node() {
+            tokens.extend(all_tokens(child).filter(|token| !is_trivia(token)));
+        }
+    }
+    tokens.windows(4).find_map(|window| {
+        (window[0].kind() == CppKind::Token(Tok::Identifier)
+            && window[0].text().eq_ignore_ascii_case("align")
+            && window[1].kind() == CppKind::Token(Tok::LeftParen)
+            && window[2].kind() == CppKind::Token(Tok::IntegerLiteral)
+            && window[3].kind() == CppKind::Token(Tok::RightParen))
+        .then(|| window[2].text().parse::<usize>().ok())
+        .flatten()
+    })
 }
 
 // Helper retained for token-based diagnostics; returns an arbitrary node to

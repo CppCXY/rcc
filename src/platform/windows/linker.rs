@@ -96,6 +96,20 @@ fn command_arguments(
                 index += 1;
             }
             value if value.starts_with("-Wl,") => {
+                // CMake's GNU-driver executable rule passes ELF-style
+                // import-library/version/archive switches even on Windows.
+                // The MSVC linker has no use for them; the import library
+                // and version resource are not emitted by rcc. Whole-archive
+                // requests are harmless to drop because the objects are
+                // passed directly or resolved from the archive as needed.
+                if value.starts_with("-Wl,--out-implib,")
+                    || value.starts_with("-Wl,--major-image-version,")
+                    || value.starts_with("-Wl,--minor-image-version,")
+                    || value.starts_with("-Wl,--whole-archive")
+                    || value.starts_with("-Wl,--no-whole-archive")
+                {
+                    continue;
+                }
                 for part in value["-Wl,".len()..].split(',') {
                     if !part.is_empty() {
                         arguments.push(part.to_string());

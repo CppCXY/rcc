@@ -45,6 +45,16 @@ pub trait Platform {
 
     /// Default executable name when linking without `-o`.
     fn default_executable_name(&self) -> &'static str;
+
+    /// A CRT inline wrapper and the exported symbol implementing it.
+    ///
+    /// The UCRT declares functions such as `time` only as `static __inline`
+    /// definitions that forward to `_time64`. rcc does not compile system
+    /// header bodies, so a direct reference to the wrapper is redirected here.
+    fn inline_crt_alias(&self, name: &str) -> Option<&'static str> {
+        let _ = name;
+        None
+    }
 }
 
 /// Select the platform implementation for the host environment.

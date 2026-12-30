@@ -20,10 +20,12 @@ use crate::ir::{
     self, Expr, ExprId, ExprKind, FunctionId, GlobalId, LocalId, LocalStorage, RelocTarget, Stmt,
     StmtId, StmtKind,
 };
+use crate::platform::Platform;
 
-pub fn lower(frontend: &Frontend) -> Result<ir::Program, String> {
+pub fn lower(frontend: &Frontend, platform: &dyn Platform) -> Result<ir::Program, String> {
     let mut lowerer = Lowerer {
         frontend,
+        platform,
         program: ir::Program {
             types: ir::types::TypeTable::new(),
             globals: Vec::new(),
@@ -41,6 +43,7 @@ pub fn lower(frontend: &Frontend) -> Result<ir::Program, String> {
         static_counter: 0,
         label_counter: 0,
         user_functions: Vec::new(),
+        in_system_declaration: false,
     };
     lowerer.run()?;
     Ok(lowerer.program)
@@ -97,6 +100,7 @@ pub(super) enum ConstValue {
 
 pub(super) struct Lowerer<'a> {
     pub(super) frontend: &'a Frontend,
+    pub(super) platform: &'a dyn Platform,
     pub(super) program: ir::Program,
     pub(super) scopes: Vec<Scope>,
     pub(super) symbols: HashMap<String, Symbol>,
@@ -107,6 +111,9 @@ pub(super) struct Lowerer<'a> {
     pub(super) static_counter: usize,
     pub(super) label_counter: usize,
     pub(super) user_functions: Vec<(String, usize)>,
+    /// Set while processing a declaration that came from a system header, so its
+    /// function types keep the platform ABI instead of rcc's internal variadic ABI.
+    pub(super) in_system_declaration: bool,
 }
 
 impl Lowerer<'_> {

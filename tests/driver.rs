@@ -610,3 +610,152 @@ fn handles_guarded_recursive_includes_macro_operators_and_offsetof() {
     success(&run);
     assert_eq!(run.stdout, b"offset=8 ge=1\r\n");
 }
+
+#[test]
+fn defines_variadic_functions_and_passes_va_list_to_the_crt() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("variadic.c");
+    let executable = dir.path().join("variadic.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdarg.h>
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <time.h>
+
+static long total(int count, ...) {
+    va_list ap;
+    long sum = 0;
+    va_start(ap, count);
+    for (int i = 0; i < count; i++)
+        sum += va_arg(ap, int);
+    va_end(ap);
+    return sum;
+}
+
+static long through_pointer(long (*fn)(int, ...), int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    int first = va_arg(ap, int);
+    int second = va_arg(ap, int);
+    va_end(ap);
+    return fn(count, first, second);
+}
+
+static int render(char *buffer, size_t size, const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    int written = vsnprintf(buffer, size, format, ap);
+    va_end(ap);
+    return written;
+}
+
+static jmp_buf jump_buffer;
+
+int main(void) {
+    char text[64];
+    time_t now = time(NULL);
+    long first = total(10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    long second = through_pointer(total, 2, 9, 10);
+    int written = render(text, sizeof text, "%s=%d", "value", 42);
+    int jumped = 0;
+    if (setjmp(jump_buffer) == 0)
+        longjmp(jump_buffer, 7);
+    else
+        jumped = 7;
+    printf("%ld %ld %s %d %d %d\n", first, second, text, written, jumped, now > 0);
+    return !(first == 55 && second == 19 && text[0] == 'v' && written == 8
+             && jumped == 7 && now > 0);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"55 19 value=42 8 7 1\r\n");
+}
+
+#[test]
+fn reconstructs_split_operators_and_scales_pointer_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("operators.c");
+    let executable = dir.path().join("operators.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stddef.h>
+#include <stdio.h>
+
+struct Node {
+    long long value;
+    unsigned char tag;
+    unsigned char kind;
+    int next;
+    long long key;
+};
+
+int main(void) {
+    struct Node nodes[8];
+    ptrdiff_t delta = &nodes[5] - &nodes[2];
+    nodes[0].next = 3;
+    struct Node *cursor = &nodes[0];
+    cursor += cursor->next;
+    unsigned x = 512;
+    unsigned ge = x >= 512;
+    unsigned gt = x > 512;
+    x >>= 8;
+    x |= 1;
+    x &= 0xfe;
+    unsigned shifted = 0x12345678u >> 8;
+    int walked = (int)(cursor - &nodes[0]);
+    printf("%d %d %u %u %u %x\n", (int)delta, walked, ge, gt, x, shifted);
+    return !(delta == 3 && walked == 3 && ge == 1 && gt == 0 && x == 2
+             && shifted == 0x123456);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"3 3 1 0 2 123456\r\n");
+}
+
+#[test]
+fn writes_compiler_style_dependency_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let include = dir.path().join("value.h");
+    let input = dir.path().join("main.c");
+    let object = dir.path().join("main.obj");
+    let dependencies = dir.path().join("main.d");
+    std::fs::write(&include, "#define VALUE 42\n").unwrap();
+    std::fs::write(
+        &input,
+        "#if 0\n#include \"inactive.h\"\n#endif\n\
+         #include \"value.h\"\nint value(void) { return VALUE; }\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-c")
+        .arg("-MD")
+        .arg("-MT")
+        .arg("custom target.obj")
+        .arg("-MF")
+        .arg(&dependencies)
+        .arg("-o")
+        .arg(&object)
+        .arg(&input)
+        .output()
+        .unwrap();
+    success(&output);
+    assert!(object.is_file());
+    let text = std::fs::read_to_string(&dependencies).unwrap();
+    assert!(text.starts_with("custom\\ target.obj:"), "{text}");
+    assert!(text.contains("main.c"), "{text}");
+    assert!(text.contains("value.h"), "{text}");
+    assert!(!text.contains("inactive.h"), "{text}");
+}

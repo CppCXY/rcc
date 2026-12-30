@@ -21,6 +21,9 @@ Modes:
   -c                 compile and assemble sources, do not link
   -fsyntax-only      parse and type-check only
   -o <file>          write output to <file>
+  -MD, -MMD          write a compiler-style dependency file
+  -MF <file>         dependency file name
+  -MT <target>       target name in the dependency file
 
 Preprocessor and language:
   -I <dir>, -I<dir>            add an include directory
@@ -71,6 +74,9 @@ struct Cli {
     help: bool,
     version: bool,
     requested_target: Option<String>,
+    emit_dependencies: bool,
+    dependency_file: Option<PathBuf>,
+    dependency_target: Option<String>,
 }
 
 impl Default for Cli {
@@ -90,6 +96,9 @@ impl Default for Cli {
             help: false,
             version: false,
             requested_target: None,
+            emit_dependencies: false,
+            dependency_file: None,
+            dependency_target: None,
         }
     }
 }
@@ -200,6 +209,17 @@ fn run() -> Result<(), String> {
                 None => default_compile_output(&input.path, platform.object_extension()),
             };
             write_output(&output, &object)?;
+            if cli.emit_dependencies {
+                let dependency_file = cli
+                    .dependency_file
+                    .clone()
+                    .unwrap_or_else(|| output.with_extension("d"));
+                let target = cli
+                    .dependency_target
+                    .clone()
+                    .unwrap_or_else(|| output.to_string_lossy().into_owned());
+                write_dependencies(&dependency_file, &target, &frontend.dependency_files())?;
+            }
             continue;
         }
         if cli.assemble_only {
@@ -268,7 +288,7 @@ fn analyze(
     if trace {
         eprintln!("rcc-trace: lower");
     }
-    let program = lower::lower(&frontend)?;
+    let program = lower::lower(&frontend, platform)?;
     if trace {
         eprintln!(
             "rcc-trace: lowered {} expressions, {} statements",
@@ -335,6 +355,40 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
+fn dependency_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            ' ' | '#' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            '$' => escaped.push_str("$$"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn write_dependencies(path: &Path, target: &str, inputs: &[PathBuf]) -> Result<(), String> {
+    let mut line = dependency_path(Path::new(target));
+    line.push(':');
+    let mut columns = line.len();
+    for input in inputs {
+        let escaped = dependency_path(input);
+        if columns + escaped.len() + 1 > 100 {
+            line.push_str(" \\\n ");
+            columns = 1;
+        }
+        line.push(' ');
+        line.push_str(&escaped);
+        columns += escaped.len() + 1;
+    }
+    line.push('\n');
+    write_output(path, line.as_bytes())
+}
+
 fn write_assembly(
     platform: &dyn Platform,
     object: &[u8],
@@ -375,6 +429,13 @@ fn parse_arguments() -> Result<Cli, String> {
                 "-c" => cli.compile_only = true,
                 "-S" => cli.assemble_only = true,
                 "-fsyntax-only" => cli.syntax_only = true,
+                "-MD" | "-MMD" => cli.emit_dependencies = true,
+                "-MF" => {
+                    cli.dependency_file = Some(PathBuf::from(take_value(&mut arguments, "-MF")?));
+                }
+                "-MT" | "-MQ" => {
+                    cli.dependency_target = Some(take_string(&mut arguments, &text)?);
+                }
                 "-o" => {
                     if cli.output.is_some() {
                         return Err("output specified more than once".into());
@@ -412,6 +473,7 @@ fn parse_arguments() -> Result<Cli, String> {
                 "-m64" => {}
                 "-m32" => return Err("32-bit targets are not supported".into()),
                 "-pthread" => {}
+                "-v" | "--verbose" => {}
                 "-static" | "-shared" => cli.link_args.push(text.clone()),
                 "-w" => cli.suppress_warnings = true,
                 "-Werror" | "-Werror=all" => cli.warnings_as_errors = true,

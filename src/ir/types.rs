@@ -19,6 +19,10 @@ pub struct FunctionType {
     pub result: TypeId,
     pub parameters: Vec<TypeId>,
     pub variadic: bool,
+    /// Variadic user functions use an internal ABI: the caller passes a pointer to a
+    /// contiguous array of 8-byte argument slots as an additional first parameter.
+    /// System declarations such as `printf` keep the platform's native ABI.
+    pub internal_variadic_abi: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -135,7 +139,7 @@ impl TypeTable {
         let is_union = self.records[id].is_union;
         if is_union {
             let mut size = 0usize;
-            let mut align = 1usize;
+            let mut align = self.records[id].align;
             for (index, field) in fields.iter().enumerate() {
                 let field_align = self.align_of(field.ty);
                 let field_size = self.size_of(field.ty).ok_or_else(|| {
@@ -154,7 +158,7 @@ impl TypeTable {
             record.complete = true;
         } else {
             let mut offset = 0usize;
-            let mut align = 1usize;
+            let mut align = self.records[id].align;
             for (index, field) in fields.iter().enumerate() {
                 let field_align = self.align_of(field.ty);
                 let field_size = match self.kind(field.ty) {
@@ -172,7 +176,9 @@ impl TypeTable {
                 align = align.max(field_align);
                 offset = round_up(offset, field_align);
                 self.records[id].fields[index].offset = offset;
-                offset = offset.checked_add(field_size).ok_or("record is too large")?;
+                offset = offset
+                    .checked_add(field_size)
+                    .ok_or("record is too large")?;
             }
             let record = &mut self.records[id];
             record.size = round_up(offset, align);
@@ -352,14 +358,15 @@ impl TypeTable {
     pub fn size_of(&self, id: TypeId) -> Option<usize> {
         Some(match self.kind(id) {
             TypeKind::Void => 1,
-            TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::SChar
-            | TypeKind::UChar => 1,
+            TypeKind::Bool | TypeKind::Char | TypeKind::SChar | TypeKind::UChar => 1,
             TypeKind::Short | TypeKind::UShort => 2,
-            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => 4,
+            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => {
+                4
+            }
             TypeKind::LongLong | TypeKind::ULongLong | TypeKind::Double | TypeKind::Pointer(_) => 8,
-            TypeKind::Array(element, Some(length)) => self.size_of(*element)?.checked_mul(*length)?,
+            TypeKind::Array(element, Some(length)) => {
+                self.size_of(*element)?.checked_mul(*length)?
+            }
             TypeKind::Array(_, None) => return None,
             TypeKind::Function(_) => return None,
             TypeKind::Struct(_) | TypeKind::Union(_) => {
@@ -381,7 +388,9 @@ impl TypeTable {
             | TypeKind::UChar
             | TypeKind::Function(_) => 1,
             TypeKind::Short | TypeKind::UShort => 2,
-            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => 4,
+            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => {
+                4
+            }
             TypeKind::LongLong | TypeKind::ULongLong | TypeKind::Double | TypeKind::Pointer(_) => 8,
             TypeKind::Array(element, _) => self.align_of(*element),
             TypeKind::Struct(_) | TypeKind::Union(_) => {
@@ -448,7 +457,11 @@ impl TypeTable {
                 } else {
                     "struct"
                 };
-                match self.records.get(*record_id).and_then(|record| record.name.as_deref()) {
+                match self
+                    .records
+                    .get(*record_id)
+                    .and_then(|record| record.name.as_deref())
+                {
                     Some(name) => format!("{kind} {name}"),
                     None => format!("{kind} <anonymous>"),
                 }
@@ -463,7 +476,11 @@ impl TypeTable {
                     "{} ({}{}{})",
                     self.type_name(function.result),
                     parameters.join(", "),
-                    if function.variadic && !parameters.is_empty() { ", " } else { "" },
+                    if function.variadic && !parameters.is_empty() {
+                        ", "
+                    } else {
+                        ""
+                    },
                     if function.variadic { "..." } else { "" }
                 )
             }

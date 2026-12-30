@@ -240,6 +240,11 @@ fn function_signature(
     function: &FunctionType,
 ) -> Result<ir::Signature, String> {
     let mut signature = module.make_signature();
+    if function.internal_variadic_abi {
+        signature
+            .params
+            .push(AbiParam::new(module.target_config().pointer_type()));
+    }
     for parameter in &function.parameters {
         if types.is_aggregate(*parameter)
             || types.is_function(*parameter)
@@ -397,12 +402,30 @@ fn define_function(
             windows_abi,
         };
 
-        for (local, value) in function.parameters.iter().zip(arguments) {
+        if function_type.internal_variadic_abi {
+            let hidden = function
+                .variadic_list
+                .ok_or_else(|| "variadic function has no argument-slot pointer".to_string())?;
+            let value = *arguments.first().ok_or_else(|| {
+                "variadic function is missing its argument-slot pointer".to_string()
+            })?;
+            let slot = emitter.slot_for(hidden)?;
+            let ptr_type = emitter.ptr_ty();
+            let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
+            let ty = program.locals[hidden].ty;
+            emitter.store_at(address, 0, ty, value)?;
+        }
+        let argument_offset = usize::from(function_type.internal_variadic_abi);
+        for (local, value) in function
+            .parameters
+            .iter()
+            .zip(arguments.iter().skip(argument_offset))
+        {
             let slot = emitter.slot_for(*local)?;
             let ptr_type = emitter.ptr_ty();
             let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
             let ty = program.locals[*local].ty;
-            emitter.store_at(address, 0, ty, value)?;
+            emitter.store_at(address, 0, ty, *value)?;
         }
 
         emitter.statement(body)?;
@@ -1657,6 +1680,28 @@ impl Emitter<'_, '_> {
 
         match op {
             BinaryOp::Add | BinaryOp::Subtract => {
+                // Pointer minus pointer produces an integer (`ptrdiff_t`), so this must be
+                // decided from the operands rather than from the result type. The previous
+                // `result_ty` test missed it and returned a raw byte distance; Lua's chained
+                // table nodes store such a distance as an element count.
+                if op == BinaryOp::Subtract
+                    && self.program.types.is_pointer(left_ty)
+                    && self.program.types.is_pointer(right_ty)
+                {
+                    let difference = self.builder.ins().isub(left_value, right_value);
+                    let size = self
+                        .program
+                        .types
+                        .pointee(left_ty)
+                        .and_then(|element| self.program.types.size_of(element))
+                        .unwrap_or(1);
+                    return Ok(if size > 1 {
+                        let stride = self.builder.ins().iconst(types::I64, size as i64);
+                        self.builder.ins().sdiv(difference, stride)
+                    } else {
+                        difference
+                    });
+                }
                 if self.program.types.is_pointer(result_ty) {
                     let left_pointer = self.program.types.is_pointer(left_ty);
                     let right_pointer = self.program.types.is_pointer(right_ty);
@@ -1959,9 +2004,28 @@ impl Emitter<'_, '_> {
                 .error(callee_expr.offset, "called object is not callable"));
         };
         let target = self.eval_scalar(callee)?;
+        let setjmp_without_frame = arguments.len() == 1
+            && self.direct_function_name(callee).is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "setjmp"
+                        | "setjmpex"
+                        | "_setjmp"
+                        | "_setjmpex"
+                        | "__intrinsic_setjmp"
+                        | "__intrinsic_setjmpex"
+                )
+            });
         let mut signature = self.module.make_signature();
         let mut values = Vec::with_capacity(arguments.len());
         let fixed = function_type.parameters.len();
+        if function_type.internal_variadic_abi {
+            let variadic = arguments.len().saturating_sub(fixed);
+            let bytes = variadic.saturating_mul(8).max(1);
+            let (_, slots) = self.temp_slot(bytes, 8)?;
+            signature.params.push(AbiParam::new(self.ptr_ty()));
+            values.push(slots);
+        }
         for (index, argument) in arguments.iter().enumerate() {
             let argument_ty = self.ty(*argument);
             if self.program.types.is_aggregate(argument_ty)
@@ -1978,7 +2042,17 @@ impl Emitter<'_, '_> {
             if actual != ir_ty {
                 return Err("internal argument type mismatch".into());
             }
-            if self.windows_abi && function_type.variadic && index >= fixed {
+            if function_type.internal_variadic_abi && index >= fixed {
+                let slot_value = self.value_to_vararg_slot(value, argument_ty)?;
+                let slots = values[0];
+                let offset = (index - fixed)
+                    .checked_mul(8)
+                    .and_then(|offset| i32::try_from(offset).ok())
+                    .ok_or_else(|| "too many variadic arguments".to_string())?;
+                self.builder
+                    .ins()
+                    .store(self.mem_flags, slot_value, slots, offset);
+            } else if self.windows_abi && function_type.variadic && index >= fixed {
                 // Windows x64 variadic arguments occupy one 8-byte positional slot
                 // each. Floating-point values are passed in the corresponding
                 // general-purpose register (their XMM copy is not what the UCRT
@@ -1990,6 +2064,18 @@ impl Emitter<'_, '_> {
                 signature.params.push(AbiParam::new(ir_ty));
                 values.push(value);
             }
+        }
+        if setjmp_without_frame {
+            // MSVC's x64 setjmp entry points are compiler intrinsics with an
+            // undocumented second argument: the caller's stack pointer before
+            // the call. The CRT stores it in `_JUMP_BUFFER.Frame`, and longjmp
+            // hands it to RtlUnwindEx. Passing NULL disables the SEH unwind and
+            // uses the CRT's traditional register restore, which is the correct
+            // C setjmp/longjmp contract for functions whose unwind metadata is
+            // not part of the C ABI.
+            let pointer_ty = self.ptr_ty();
+            signature.params.push(AbiParam::new(pointer_ty));
+            values.push(self.builder.ins().iconst(pointer_ty, 0));
         }
         if !self.program.types.is_void(function_type.result) {
             signature
@@ -2003,6 +2089,19 @@ impl Emitter<'_, '_> {
         } else {
             let results = self.builder.inst_results(call);
             Ok(results.first().copied())
+        }
+    }
+
+    fn direct_function_name(&self, expression: ExprId) -> Option<String> {
+        let node = self.expr(expression);
+        let inner = match node.kind {
+            hir::ExprKind::Decay(inner) | hir::ExprKind::Cast(inner) => inner,
+            _ => return None,
+        };
+        let inner = self.expr(inner);
+        match inner.kind {
+            hir::ExprKind::Function(id) => Some(self.program.functions[id].name.clone()),
+            _ => None,
         }
     }
 

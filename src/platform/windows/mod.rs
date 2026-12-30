@@ -82,4 +82,18 @@ impl Platform for WindowsPlatform {
     fn default_executable_name(&self) -> &'static str {
         "a.exe"
     }
+
+    fn inline_crt_alias(&self, name: &str) -> Option<&'static str> {
+        Some(match name {
+            "time" => "_time64",
+            "gmtime" => "_gmtime64",
+            "localtime" => "_localtime64",
+            "mktime" => "_mktime64",
+            "difftime" => "_difftime64",
+            "ctime" => "_ctime64",
+            "_mkgmtime" => "_mkgmtime64",
+            "timespec_get" => "_timespec64_get",
+            _ => return None,
+        })
+    }
 }

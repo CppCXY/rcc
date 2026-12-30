@@ -135,6 +135,17 @@ impl Frontend {
             .is_some_and(|file| file.is_system)
     }
 
+    /// Every file that contributed to the translated translation unit, in
+    /// inclusion order. This is the input to a compiler-style `.d` file.
+    pub fn dependency_files(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        self.files
+            .iter()
+            .filter(|file| seen.insert(file.path.clone()))
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
     pub fn error(&self, offset: usize, message: impl AsRef<str>) -> String {
         let Some(span) = self.span_at(offset) else {
             return format!("preprocessed:{offset}: {}", message.as_ref());
