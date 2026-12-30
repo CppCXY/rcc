@@ -1,0 +1,370 @@
+use super::*;
+
+/// Per-function facts gathered before lowering: scalar locals that may stay in
+/// SSA, computed-goto usage, and global accesses used to prove label tables
+/// immutable.
+pub(super) struct LocalPromotion {
+    pub(super) declared: Vec<LocalId>,
+    pub(super) address_taken: HashSet<LocalId>,
+    pub(super) computed_goto: bool,
+    pub(super) safe_table_uses: HashSet<GlobalId>,
+    pub(super) other_global_uses: HashSet<GlobalId>,
+}
+
+pub(super) fn label_table_dispatch(
+    program: &hir::Program,
+    expression: ExprId,
+) -> Option<(GlobalId, ExprId)> {
+    let hir::ExprKind::Index { base, index } = &program.expr(expression).kind else {
+        return None;
+    };
+    let hir::ExprKind::Decay(inner) = &program.expr(*base).kind else {
+        return None;
+    };
+    let hir::ExprKind::Global(global) = &program.expr(*inner).kind else {
+        return None;
+    };
+    Some((*global, *index))
+}
+
+fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local) -> bool {
+    local.storage == LocalStorage::Stack
+        && (types.is_integer(local.ty)
+            || types.is_pointer(local.ty)
+            || matches!(types.kind(local.ty), TypeKind::Float | TypeKind::Double))
+}
+
+pub(super) fn analyze_local_promotion(
+    program: &hir::Program,
+    function: &hir::Function,
+) -> LocalPromotion {
+    enum Task {
+        Statement(StmtId),
+        Expression(ExprId),
+        Address(ExprId),
+    }
+
+    let mut promotion = LocalPromotion {
+        declared: Vec::new(),
+        address_taken: HashSet::new(),
+        computed_goto: false,
+        safe_table_uses: HashSet::new(),
+        other_global_uses: HashSet::new(),
+    };
+    let mut declared = HashSet::new();
+    for &local in &function.parameters {
+        if local_can_be_promoted(&program.types, &program.locals[local]) && declared.insert(local) {
+            promotion.declared.push(local);
+        }
+    }
+
+    let Some(body) = function.body else {
+        return promotion;
+    };
+    let mut statements = HashSet::new();
+    let mut expressions = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut tasks = vec![Task::Statement(body)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Statement(id) => {
+                if !statements.insert(id) {
+                    continue;
+                }
+                match &program.stmt(id).kind {
+                    StmtKind::Block(statements) => {
+                        for &statement in statements {
+                            tasks.push(Task::Statement(statement));
+                        }
+                    }
+                    StmtKind::Decl(declarations) => {
+                        for (local, initializer) in declarations {
+                            if local_can_be_promoted(&program.types, &program.locals[*local])
+                                && declared.insert(*local)
+                            {
+                                promotion.declared.push(*local);
+                            }
+                            if let Some(initializer) = initializer {
+                                for op in &initializer.ops {
+                                    match op {
+                                        InitOp::Store { value, .. }
+                                        | InitOp::Copy { value, .. } => {
+                                            tasks.push(Task::Expression(*value));
+                                        }
+                                        InitOp::Bytes { .. } => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::Expr(expression) => {
+                        tasks.push(Task::Expression(*expression));
+                    }
+                    StmtKind::ComputedGoto(expression) => {
+                        promotion.computed_goto = true;
+                        if let Some((global, index)) = label_table_dispatch(program, *expression) {
+                            promotion.safe_table_uses.insert(global);
+                            tasks.push(Task::Expression(index));
+                        } else {
+                            tasks.push(Task::Expression(*expression));
+                        }
+                    }
+                    StmtKind::If {
+                        condition,
+                        then_branch,
+                        else_branch,
+                    } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Statement(*then_branch));
+                        if let Some(else_branch) = else_branch {
+                            tasks.push(Task::Statement(*else_branch));
+                        }
+                    }
+                    StmtKind::While { condition, body } | StmtKind::DoWhile { body, condition } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::For {
+                        init,
+                        condition,
+                        step,
+                        body,
+                    } => {
+                        if let Some(init) = init {
+                            tasks.push(Task::Statement(*init));
+                        }
+                        if let Some(condition) = condition {
+                            tasks.push(Task::Expression(*condition));
+                        }
+                        if let Some(step) = step {
+                            tasks.push(Task::Expression(*step));
+                        }
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::Switch { value, body, .. } => {
+                        tasks.push(Task::Expression(*value));
+                        tasks.push(Task::Statement(*body));
+                    }
+                    StmtKind::Return(Some(value)) => {
+                        tasks.push(Task::Expression(*value));
+                    }
+                    StmtKind::Return(None)
+                    | StmtKind::Label(_)
+                    | StmtKind::Goto(_)
+                    | StmtKind::Break
+                    | StmtKind::Continue
+                    | StmtKind::Empty => {}
+                }
+            }
+            Task::Expression(id) => {
+                if !expressions.insert(id) {
+                    continue;
+                }
+                match &program.expr(id).kind {
+                    hir::ExprKind::Global(global) => {
+                        promotion.other_global_uses.insert(*global);
+                    }
+                    hir::ExprKind::Int(_)
+                    | hir::ExprKind::Float(_)
+                    | hir::ExprKind::Local(_)
+                    | hir::ExprKind::Function(_)
+                    | hir::ExprKind::String(_)
+                    | hir::ExprKind::LabelAddress(_) => {}
+                    hir::ExprKind::Decay(inner) | hir::ExprKind::AddressOf(inner) => {
+                        tasks.push(Task::Address(*inner));
+                    }
+                    hir::ExprKind::Deref(inner) | hir::ExprKind::Cast(inner) => {
+                        tasks.push(Task::Expression(*inner));
+                    }
+                    hir::ExprKind::Member { base, .. } => {
+                        tasks.push(Task::Expression(*base));
+                    }
+                    hir::ExprKind::Index { base, index } => {
+                        tasks.push(Task::Expression(*base));
+                        tasks.push(Task::Expression(*index));
+                    }
+                    hir::ExprKind::Call { callee, arguments } => {
+                        tasks.push(Task::Expression(*callee));
+                        for &argument in arguments {
+                            tasks.push(Task::Expression(argument));
+                        }
+                    }
+                    hir::ExprKind::Unary { operand, .. } => {
+                        tasks.push(Task::Expression(*operand));
+                    }
+                    hir::ExprKind::Binary { left, right, .. } => {
+                        tasks.push(Task::Expression(*left));
+                        tasks.push(Task::Expression(*right));
+                    }
+                    hir::ExprKind::Assign { target, value, .. } => {
+                        tasks.push(Task::Expression(*target));
+                        tasks.push(Task::Expression(*value));
+                    }
+                    hir::ExprKind::Conditional {
+                        condition,
+                        then_expr,
+                        else_expr,
+                    } => {
+                        tasks.push(Task::Expression(*condition));
+                        tasks.push(Task::Expression(*then_expr));
+                        tasks.push(Task::Expression(*else_expr));
+                    }
+                    hir::ExprKind::Comma(expressions) => {
+                        for &expression in expressions {
+                            tasks.push(Task::Expression(expression));
+                        }
+                    }
+                    hir::ExprKind::IncDec { target, .. } => {
+                        tasks.push(Task::Expression(*target));
+                    }
+                    hir::ExprKind::VaStart { list }
+                    | hir::ExprKind::VaArg { list }
+                    | hir::ExprKind::VaEnd { list } => {
+                        tasks.push(Task::Expression(*list));
+                    }
+                    hir::ExprKind::VaCopy {
+                        destination,
+                        source,
+                    } => {
+                        tasks.push(Task::Expression(*destination));
+                        tasks.push(Task::Expression(*source));
+                    }
+                }
+            }
+            Task::Address(id) => {
+                if !addresses.insert(id) {
+                    continue;
+                }
+                match &program.expr(id).kind {
+                    hir::ExprKind::Local(local) => {
+                        promotion.address_taken.insert(*local);
+                    }
+                    hir::ExprKind::Member { base, .. } => {
+                        tasks.push(Task::Address(*base));
+                    }
+                    hir::ExprKind::Index { base, index } => {
+                        if matches!(
+                            program.types.kind(program.expr(*base).ty),
+                            TypeKind::Array(_, _)
+                        ) {
+                            tasks.push(Task::Address(*base));
+                        } else {
+                            tasks.push(Task::Expression(*base));
+                        }
+                        tasks.push(Task::Expression(*index));
+                    }
+                    hir::ExprKind::Decay(inner)
+                    | hir::ExprKind::AddressOf(inner)
+                    | hir::ExprKind::Cast(inner) => {
+                        tasks.push(Task::Address(*inner));
+                    }
+                    hir::ExprKind::Deref(inner) => {
+                        tasks.push(Task::Expression(*inner));
+                    }
+                    _ => tasks.push(Task::Expression(id)),
+                }
+            }
+        }
+    }
+    promotion
+}
+
+/// Finds internal static arrays of label addresses whose every reference in
+/// the program is a read-only computed-goto table. Any other reference could
+/// expose or mutate the table, so those tables keep the label-id path.
+pub(super) fn readonly_label_tables(
+    program: &hir::Program,
+    promotions: &[Option<LocalPromotion>],
+) -> HashSet<GlobalId> {
+    let mut candidates = HashSet::new();
+    for (id, global) in program.globals.iter().enumerate() {
+        if !global.is_static || !global.defined {
+            continue;
+        }
+        let Some(init) = &global.init else {
+            continue;
+        };
+        if !init.relocations.is_empty() {
+            continue;
+        }
+        let TypeKind::Array(element, Some(length)) = program.types.kind(global.ty).clone() else {
+            continue;
+        };
+        if !program.types.is_pointer(element) || program.types.size_of(element) != Some(8) {
+            continue;
+        }
+        let Some(size) = length.checked_mul(8) else {
+            continue;
+        };
+        if init.bytes.len() < size {
+            continue;
+        }
+        candidates.insert(id);
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let mut escaped = HashSet::new();
+    for global in &program.globals {
+        let Some(init) = &global.init else {
+            continue;
+        };
+        for relocation in &init.relocations {
+            if let RelocTarget::Global(target) = &relocation.target {
+                if candidates.contains(target) {
+                    escaped.insert(*target);
+                }
+            }
+        }
+    }
+    let mut safe = HashSet::new();
+    for promotion in promotions.iter().flatten() {
+        for global in &promotion.safe_table_uses {
+            if candidates.contains(global) {
+                safe.insert(*global);
+            }
+        }
+        for global in &promotion.other_global_uses {
+            if candidates.contains(global) {
+                escaped.insert(*global);
+            }
+        }
+    }
+    safe.retain(|global| !escaped.contains(global));
+    safe
+}
+
+/// Converts a compile-time label-address table into branch targets for the
+/// current function. Returns `None` if an entry is not a label of this function.
+pub(super) fn label_table_targets(
+    program: &hir::Program,
+    global_id: GlobalId,
+    label_targets: &[Block],
+    label_base: u64,
+) -> Option<Vec<Block>> {
+    const MAX_ENTRIES: usize = 65536;
+    let global = program.globals.get(global_id)?;
+    let init = global.init.as_ref()?;
+    if !init.relocations.is_empty() {
+        return None;
+    }
+    let TypeKind::Array(element, Some(length)) = program.types.kind(global.ty).clone() else {
+        return None;
+    };
+    if length == 0 || length > MAX_ENTRIES {
+        return None;
+    }
+    if !program.types.is_pointer(element) || program.types.size_of(element) != Some(8) {
+        return None;
+    }
+    let mut targets = Vec::with_capacity(length);
+    for index in 0..length {
+        let start = index.checked_mul(8)?;
+        let bytes = init.bytes.get(start..start.checked_add(8)?)?;
+        let raw = u64::from_le_bytes(bytes.try_into().ok()?);
+        let local = raw.checked_sub(label_base)?;
+        let target = *label_targets.get(usize::try_from(local).ok()?)?;
+        targets.push(target);
+    }
+    Some(targets)
+}
