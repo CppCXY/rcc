@@ -4,12 +4,16 @@
 //! together with the frontend source map (for diagnostics) and returns a native
 //! object file for the compiler's target ABI.
 
+pub mod abi;
 pub mod cranelift;
+pub mod unwind;
 
 pub use cranelift::CraneliftBackend;
+pub use unwind::UnwindPolicy;
 
 use crate::frontend::Frontend;
 use crate::ir;
+use crate::platform::AbiKind;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -17,9 +21,10 @@ pub struct Options {
     pub opt_level: String,
     /// Target triple understood by Cranelift, selected by the platform layer.
     pub target: String,
-    /// Whether to emit the Windows x64 `.pdata`/`.xdata` unwind tables and use
-    /// the Windows x64 variadic calling convention.
-    pub windows_unwind: bool,
+    /// C ABI selected by the target description.
+    pub abi: AbiKind,
+    /// Unwind metadata format selected for the target object format.
+    pub unwind: UnwindPolicy,
 }
 
 impl Default for Options {
@@ -27,7 +32,8 @@ impl Default for Options {
         Self {
             opt_level: "none".to_string(),
             target: String::new(),
-            windows_unwind: false,
+            abi: AbiKind::WindowsX64,
+            unwind: UnwindPolicy::None,
         }
     }
 }

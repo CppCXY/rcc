@@ -16,6 +16,12 @@ pub enum OperatingSystem {
     Windows,
 }
 
+/// C calling convention and object-level ABI family for the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiKind {
+    WindowsX64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Endianness {
@@ -29,6 +35,7 @@ pub struct TargetSpec {
     pub triple: &'static str,
     pub architecture: Architecture,
     pub operating_system: OperatingSystem,
+    pub abi: AbiKind,
     pub endianness: Endianness,
     pub char_bytes: u8,
     pub short_bytes: u8,
@@ -55,6 +62,7 @@ impl TargetSpec {
         triple: "x86_64-pc-windows-msvc",
         architecture: Architecture::X86_64,
         operating_system: OperatingSystem::Windows,
+        abi: AbiKind::WindowsX64,
         endianness: Endianness::Little,
         char_bytes: 1,
         short_bytes: 2,

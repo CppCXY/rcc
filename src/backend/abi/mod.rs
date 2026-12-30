@@ -1,0 +1,168 @@
+//! C calling-convention plans consumed by the generic Cranelift backend.
+//!
+//! The source-level HIR deliberately keeps C types. Each backend ABI turns a
+//! value into physical parameter/return parts, and the generic emitter only
+//! materializes those plans. Stage 1 contains the Windows x64 implementation;
+//! System V x64 and Apple AArch64 will add their own modules behind this API.
+
+use cranelift_codegen::ir::types;
+use cranelift_codegen::ir::{self, Value};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::FunctionBuilder;
+use cranelift_object::ObjectModule;
+
+use crate::ir::types::{FunctionType, TypeId, TypeTable};
+use crate::platform::AbiKind;
+
+mod windows_x64;
+
+/// One physical scalar piece of a by-value or by-register value.
+#[derive(Clone, Debug)]
+pub struct ValuePart {
+    pub offset: usize,
+    pub ir_type: ir::Type,
+}
+
+/// How a source-level C value crosses a function boundary.
+#[derive(Clone, Debug)]
+pub enum ValuePlan {
+    /// Ordinary scalar (or void when used as a result).
+    Scalar,
+    /// Aggregate passed/returned in one or more physical parts.
+    Direct { size: usize, parts: Vec<ValuePart> },
+    /// Aggregate passed by caller-allocated copy or returned through a hidden
+    /// result pointer, according to the ABI.
+    Indirect { size: usize },
+}
+
+impl ValuePlan {
+    pub fn aggregate_size(&self) -> Option<usize> {
+        match self {
+            Self::Scalar => None,
+            Self::Direct { size, .. } | Self::Indirect { size } => Some(*size),
+        }
+    }
+
+    pub fn is_indirect(&self) -> bool {
+        matches!(self, Self::Indirect { .. })
+    }
+}
+
+/// A register/stack slot that a variadic definition must spill so that
+/// `va_start` can reach unnamed arguments.
+#[derive(Clone, Debug)]
+pub struct VariadicSpill {
+    /// Index into the low-level Cranelift function arguments.
+    pub argument_index: usize,
+    /// Byte displacement from the frame pointer.
+    pub displacement: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariadicProloguePlan {
+    pub spills: Vec<VariadicSpill>,
+    pub va_list_displacement: usize,
+}
+
+/// ABI-level signature plan for one function definition.
+#[derive(Clone, Debug)]
+pub struct SignaturePlan {
+    pub signature: ir::Signature,
+    pub parameters: Vec<ValuePlan>,
+    pub result: ValuePlan,
+    /// The result is an indirect result. In this plan its hidden pointer
+    /// occupies the first physical argument slot.
+    pub sret: bool,
+    pub variadic: Option<VariadicProloguePlan>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallArgumentKind {
+    Normal,
+    /// The argument occupies one variadic positional slot in a general-purpose
+    /// register/stack slot and must be converted by the ABI.
+    VariadicSlot,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallArgumentPlan {
+    pub value: ValuePlan,
+    pub kind: CallArgumentKind,
+}
+
+/// Extra call arguments appended after the source arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenArgument {
+    /// MSVC's x64 setjmp intrinsic takes the caller's pre-call RSP.
+    StackPointer,
+}
+
+/// ABI-level plan for one call site.
+#[derive(Clone, Debug)]
+pub struct CallPlan {
+    pub signature: ir::Signature,
+    pub arguments: Vec<CallArgumentPlan>,
+    pub result: ValuePlan,
+    /// The hidden result pointer is the first physical argument.
+    pub sret: bool,
+    /// ABI-required arguments appended after the source arguments.
+    pub hidden_arguments: Vec<HiddenArgument>,
+}
+
+pub trait Abi: Sync {
+    fn default_call_conv(&self) -> CallConv;
+
+    /// Whether this ABI requires a real frame pointer for its unwind and
+    /// setjmp contract.
+    fn frame_pointer_required(&self) -> bool;
+
+    fn scalar_type(
+        &self,
+        module: &ObjectModule,
+        types: &TypeTable,
+        ty: TypeId,
+    ) -> Result<ir::Type, String>;
+
+    fn value_plan(&self, types: &TypeTable, ty: TypeId) -> Result<ValuePlan, String>;
+
+    fn function_plan(
+        &self,
+        module: &ObjectModule,
+        types: &TypeTable,
+        function: &FunctionType,
+        definition: bool,
+    ) -> Result<SignaturePlan, String>;
+
+    fn call_plan(
+        &self,
+        module: &ObjectModule,
+        types: &TypeTable,
+        function: &FunctionType,
+        argument_types: &[TypeId],
+        direct_name: Option<&str>,
+    ) -> Result<CallPlan, String>;
+
+    fn convert_variadic_scalar(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        types: &TypeTable,
+        value: Value,
+        ty: TypeId,
+    ) -> Result<Value, String>;
+}
+
+pub fn lookup(kind: AbiKind) -> &'static dyn Abi {
+    match kind {
+        AbiKind::WindowsX64 => &windows_x64::WINDOWS_X64,
+    }
+}
+
+pub(super) fn integer_type_of_size(size: usize) -> Result<ir::Type, String> {
+    Ok(match size {
+        1 => types::I8,
+        2 => types::I16,
+        4 => types::I32,
+        8 => types::I64,
+        _ => return Err(format!("no integer ABI type of size {size}")),
+    })
+}

@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::backend::{self, Backend, Options as BackendOptions};
+use crate::backend::{self, Backend, Options as BackendOptions, UnwindPolicy};
 use crate::compiler_env::{self, CompilerEnvironment};
 use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
 use crate::ir;
 use crate::lower;
-use crate::platform::{self, OperatingSystem, Platform};
+use crate::platform::{self, Platform};
 
 const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
 
@@ -148,8 +148,8 @@ fn run() -> Result<(), String> {
     }
     let compiler = compiler_env::current();
     cli.backend_options.target = platform.target().triple.to_string();
-    cli.backend_options.windows_unwind =
-        platform.target().operating_system == OperatingSystem::Windows;
+    cli.backend_options.abi = platform.target().abi;
+    cli.backend_options.unwind = UnwindPolicy::for_target(platform.target());
     let sources: Vec<_> = cli
         .inputs
         .iter()

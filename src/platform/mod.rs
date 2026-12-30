@@ -11,7 +11,7 @@ mod windows;
 
 use std::path::{Path, PathBuf};
 
-pub use target::{Architecture, Endianness, OperatingSystem, TargetSpec};
+pub use target::{AbiKind, Architecture, Endianness, OperatingSystem, TargetSpec};
 
 pub trait Platform {
     /// Short platform/ABI name, for diagnostics and tracing.

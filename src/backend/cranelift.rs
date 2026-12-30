@@ -1,28 +1,26 @@
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::{
-    self, AbiParam, Block, InstBuilder, JumpTableData, MemFlagsData, StackSlot, StackSlotData,
-    StackSlotKind, TrapCode, UserFuncName, Value,
+    self, Block, InstBuilder, JumpTableData, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
+    TrapCode, UserFuncName, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
-use cranelift_codegen::isa::CallConv;
-use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_codegen::settings::Configurable;
 use cranelift_codegen::{isa, settings};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
-use object::write::Relocation;
-use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::frontend::Frontend;
-use crate::ir::types::{FunctionType, TypeId, TypeKind};
+use crate::ir::types::{TypeId, TypeKind};
 use crate::ir::{
     self as hir, BinaryOp, Expr, ExprId, FunctionId, GlobalId, InitOp, Initializer, LocalId,
     LocalStorage, RelocTarget, StmtId, StmtKind, UnaryOp,
 };
 
+use super::abi::{self, Abi, CallArgumentKind, HiddenArgument, ValuePart, ValuePlan};
+use super::unwind::{self, UnwindPolicy};
 use super::{Backend, Options};
 
 pub struct CraneliftBackend;
@@ -50,17 +48,20 @@ fn object(
     if options.target.is_empty() {
         return Err("the platform layer did not select a backend target".into());
     }
+    let abi = abi::lookup(options.abi);
     let mut flags = settings::builder();
-    let unwind_info = options.windows_unwind.to_string();
+    let unwind_info = options.unwind.enabled().to_string();
     flags
         .set("unwind_info", &unwind_info)
         .map_err(|error| format!("cannot enable unwind info: {error}"))?;
     flags
         .set("opt_level", &options.opt_level)
         .map_err(|error| format!("invalid optimization level: {error}"))?;
-    flags
-        .set("preserve_frame_pointers", "true")
-        .map_err(|error| format!("cannot preserve frame pointers: {error}"))?;
+    if abi.frame_pointer_required() {
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(|error| format!("cannot preserve frame pointers: {error}"))?;
+    }
     let isa = isa::lookup_by_name(&options.target)
         .map_err(|error| format!("cannot select target: {error}"))?
         .finish(settings::Flags::new(flags))
@@ -68,10 +69,12 @@ fn object(
     let builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
         .map_err(|error| format!("cannot create object builder: {error}"))?;
     let mut module = ObjectModule::new(builder);
-    if options.windows_unwind
-        && module.target_config().default_call_conv != CallConv::WindowsFastcall
-    {
-        return Err("Cranelift selected a non-Windows calling convention".into());
+    if module.target_config().default_call_conv != abi.default_call_conv() {
+        return Err(format!(
+            "Cranelift selected calling convention {:?}, but the target ABI requires {:?}",
+            module.target_config().default_call_conv,
+            abi.default_call_conv()
+        ));
     }
 
     let mut function_ids = Vec::with_capacity(program.functions.len());
@@ -82,15 +85,17 @@ fn object(
                 format!("{} has a non-function type", function.name),
             ));
         };
-        let signature = function_signature(
-            &module,
-            &program.types,
-            function_type,
-            function.body.is_some(),
-        )
-        .map_err(|message| {
-            frontend.error(function.offset, format!("{}: {message}", function.name))
-        })?;
+        let function_plan = abi
+            .function_plan(
+                &module,
+                &program.types,
+                function_type,
+                function.body.is_some(),
+            )
+            .map_err(|message| {
+                frontend.error(function.offset, format!("{}: {message}", function.name))
+            })?;
+        let signature = function_plan.signature;
         let linkage = if function.body.is_some() {
             if function.is_static {
                 Linkage::Local
@@ -199,7 +204,7 @@ fn object(
             })?;
     }
 
-    let mut unwind = Vec::new();
+    let mut unwind_records = Vec::new();
     for (function_id, function) in program.functions.iter().enumerate() {
         if function.body.is_none() {
             continue;
@@ -212,16 +217,15 @@ fn object(
             &mut module,
             function_id,
             function,
-            options.windows_unwind,
+            options.unwind,
+            abi,
         )? {
-            unwind.push(function_unwind);
+            unwind_records.push(function_unwind);
         }
     }
 
     let mut product = module.finish();
-    if options.windows_unwind {
-        emit_windows_unwind(&mut product, &unwind)?;
-    }
+    unwind::emit(&mut product, options.unwind, &unwind_records)?;
     product
         .emit()
         .map_err(|error| format!("cannot emit object file: {error}"))
@@ -242,499 +246,6 @@ fn define_string_data(module: &mut ObjectModule, bytes: &[u8]) -> Result<DataId,
     Ok(id)
 }
 
-fn function_signature(
-    module: &ObjectModule,
-    types: &crate::ir::types::TypeTable,
-    function: &FunctionType,
-    variadic_definition: bool,
-) -> Result<ir::Signature, String> {
-    let mut signature = module.make_signature();
-    let indirect_result = matches!(
-        aggregate_abi(types, function.result)?,
-        Some(AggregateAbi::Indirect(_))
-    );
-    if indirect_result {
-        signature
-            .params
-            .push(AbiParam::new(module.target_config().pointer_type()));
-    }
-    for parameter in &function.parameters {
-        signature
-            .params
-            .push(parameter_abi(module, types, *parameter)?);
-    }
-    if function.variadic && variadic_definition {
-        // Windows x64 assigns one positional slot to every parameter. A
-        // variadic callee materializes the GPR home area for unnamed slots;
-        // formal parameters for the unused register slots let it recover the
-        // values that the caller placed in those registers.
-        let named_slots = usize::from(indirect_result) + function.parameters.len();
-        for _ in named_slots..4 {
-            signature
-                .params
-                .push(AbiParam::new(module.target_config().pointer_type()));
-        }
-    }
-    match aggregate_abi(types, function.result)? {
-        Some(AggregateAbi::Direct(size)) => signature
-            .returns
-            .push(AbiParam::new(integer_type_of_size(size)?)),
-        Some(AggregateAbi::Indirect(_)) => signature
-            .returns
-            .push(AbiParam::new(module.target_config().pointer_type())),
-        None if !types.is_void(function.result) => {
-            signature
-                .returns
-                .push(AbiParam::new(abi_type(module, types, function.result)?))
-        }
-        None => {}
-    }
-    Ok(signature)
-}
-
-#[derive(Clone, Copy)]
-enum AggregateAbi {
-    Direct(usize),
-    Indirect(usize),
-}
-
-fn aggregate_abi(
-    types: &crate::ir::types::TypeTable,
-    ty: TypeId,
-) -> Result<Option<AggregateAbi>, String> {
-    if !types.is_record(ty) {
-        return Ok(None);
-    }
-    let size = types
-        .size_of(ty)
-        .ok_or_else(|| format!("record {} has an incomplete type", types.type_name(ty)))?;
-    if matches!(size, 1 | 2 | 4 | 8) {
-        Ok(Some(AggregateAbi::Direct(size)))
-    } else {
-        Ok(Some(AggregateAbi::Indirect(size)))
-    }
-}
-
-fn integer_type_of_size(size: usize) -> Result<ir::Type, String> {
-    Ok(match size {
-        1 => types::I8,
-        2 => types::I16,
-        4 => types::I32,
-        8 => types::I64,
-        _ => return Err(format!("no integer ABI type of size {size}")),
-    })
-}
-
-fn parameter_abi(
-    module: &ObjectModule,
-    types: &crate::ir::types::TypeTable,
-    ty: TypeId,
-) -> Result<AbiParam, String> {
-    match aggregate_abi(types, ty)? {
-        Some(AggregateAbi::Direct(size)) => Ok(AbiParam::new(integer_type_of_size(size)?)),
-        Some(AggregateAbi::Indirect(_)) => Ok(AbiParam::new(module.target_config().pointer_type())),
-        None if types.is_function(ty) || types.is_void(ty) => Err(format!(
-            "passing {} by value is not supported",
-            types.type_name(ty)
-        )),
-        None => Ok(AbiParam::new(abi_type(module, types, ty)?)),
-    }
-}
-
-fn abi_type(
-    module: &ObjectModule,
-    types: &crate::ir::types::TypeTable,
-    ty: TypeId,
-) -> Result<ir::Type, String> {
-    Ok(match types.kind(ty) {
-        TypeKind::Bool | TypeKind::Char | TypeKind::SChar | TypeKind::UChar => types::I8,
-        TypeKind::Short | TypeKind::UShort => types::I16,
-        TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong => types::I32,
-        TypeKind::LongLong | TypeKind::ULongLong => types::I64,
-        TypeKind::Float => types::F32,
-        TypeKind::Double => types::F64,
-        TypeKind::Pointer(_) => module.target_config().pointer_type(),
-        _ => return Err(format!("unsupported scalar type {}", types.type_name(ty))),
-    })
-}
-
-struct FunctionUnwind {
-    id: FuncId,
-    size: u32,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-enum WinUnwindCode {
-    PushNonVolatile {
-        offset: u8,
-        reg: u8,
-    },
-    StackAlloc {
-        offset: u8,
-        size: u32,
-    },
-    SetFramePointer {
-        offset: u8,
-    },
-    SaveNonVolatile {
-        offset: u8,
-        reg: u8,
-        stack_offset: u32,
-    },
-    SaveXmm {
-        offset: u8,
-        reg: u8,
-        stack_offset: u32,
-    },
-}
-
-struct WinUnwindInfo {
-    prologue_size: u8,
-    frame_register: u8,
-    frame_register_offset: u8,
-    codes: Vec<WinUnwindCode>,
-}
-
-fn decode_windows_unwind(bytes: &[u8]) -> Result<WinUnwindInfo, String> {
-    if bytes.len() < 4 || (bytes[0] & 7) != 1 || (bytes[0] >> 3) != 0 {
-        return Err("unsupported Windows unwind header".into());
-    }
-    let nodes = bytes[2] as usize;
-    let end = 4 + nodes * 2;
-    if bytes.len() < end {
-        return Err("truncated Windows unwind codes".into());
-    }
-    let mut cursor = 4;
-    let mut used = 0;
-    let mut codes = Vec::new();
-    while used < nodes {
-        if cursor + 2 > end {
-            return Err("Windows unwind code crosses the code array".into());
-        }
-        let offset = bytes[cursor];
-        let opcode = bytes[cursor + 1] & 0x0f;
-        let info = bytes[cursor + 1] >> 4;
-        cursor += 2;
-        used += 1;
-        match opcode {
-            0 => codes.push(WinUnwindCode::PushNonVolatile { offset, reg: info }),
-            1 => {
-                let size = if info == 0 {
-                    if cursor + 2 > end {
-                        return Err("truncated large Windows stack allocation".into());
-                    }
-                    let size = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as u32 * 8;
-                    cursor += 2;
-                    used += 1;
-                    size
-                } else {
-                    if cursor + 4 > end {
-                        return Err("truncated huge Windows stack allocation".into());
-                    }
-                    let size = u32::from_le_bytes([
-                        bytes[cursor],
-                        bytes[cursor + 1],
-                        bytes[cursor + 2],
-                        bytes[cursor + 3],
-                    ]);
-                    cursor += 4;
-                    used += 2;
-                    size
-                };
-                codes.push(WinUnwindCode::StackAlloc { offset, size });
-            }
-            2 => codes.push(WinUnwindCode::StackAlloc {
-                offset,
-                size: (u32::from(info) + 1) * 8,
-            }),
-            3 => codes.push(WinUnwindCode::SetFramePointer { offset }),
-            4 | 5 | 8 | 9 => {
-                let (scale, is_xmm, far) = match opcode {
-                    4 => (8u32, false, false),
-                    5 => (1, false, true),
-                    8 => (16, true, false),
-                    _ => (1, true, true),
-                };
-                let stack_offset = if far {
-                    if cursor + 4 > end {
-                        return Err("truncated far Windows unwind save".into());
-                    }
-                    let value = u32::from_le_bytes([
-                        bytes[cursor],
-                        bytes[cursor + 1],
-                        bytes[cursor + 2],
-                        bytes[cursor + 3],
-                    ]);
-                    cursor += 4;
-                    used += 2;
-                    value
-                } else {
-                    if cursor + 2 > end {
-                        return Err("truncated Windows unwind save".into());
-                    }
-                    let value = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as u32;
-                    cursor += 2;
-                    used += 1;
-                    value * scale
-                };
-                if is_xmm {
-                    codes.push(WinUnwindCode::SaveXmm {
-                        offset,
-                        reg: info,
-                        stack_offset,
-                    });
-                } else {
-                    codes.push(WinUnwindCode::SaveNonVolatile {
-                        offset,
-                        reg: info,
-                        stack_offset,
-                    });
-                }
-            }
-            other => return Err(format!("unsupported Windows unwind opcode {other}")),
-        }
-    }
-    Ok(WinUnwindInfo {
-        prologue_size: bytes[1],
-        frame_register: bytes[3] & 0x0f,
-        frame_register_offset: bytes[3] >> 4,
-        codes,
-    })
-}
-
-fn win_unwind_node_count(code: &WinUnwindCode) -> Result<usize, String> {
-    Ok(match code {
-        WinUnwindCode::PushNonVolatile { .. } | WinUnwindCode::SetFramePointer { .. } => 1,
-        WinUnwindCode::StackAlloc { size, .. } => {
-            if *size > 524_280 {
-                3
-            } else if *size > 128 {
-                2
-            } else {
-                1
-            }
-        }
-        WinUnwindCode::SaveNonVolatile { stack_offset, .. } => {
-            if stack_offset % 8 == 0 && stack_offset / 8 <= u16::MAX as u32 {
-                2
-            } else {
-                3
-            }
-        }
-        WinUnwindCode::SaveXmm { stack_offset, .. } => {
-            if stack_offset % 16 == 0 && stack_offset / 16 <= u16::MAX as u32 {
-                2
-            } else {
-                3
-            }
-        }
-    })
-}
-
-fn encode_windows_unwind(info: &WinUnwindInfo) -> Result<Vec<u8>, String> {
-    let mut nodes = 0usize;
-    for code in &info.codes {
-        nodes += win_unwind_node_count(code)?;
-    }
-    if nodes > u8::MAX as usize {
-        return Err("too many Windows unwind codes".into());
-    }
-    let mut bytes = Vec::with_capacity(4 + nodes * 2 + usize::from(nodes % 2 == 1) * 2);
-    bytes.push(1); // version 1, no flags (no SEH handler)
-    bytes.push(info.prologue_size);
-    bytes.push(nodes as u8);
-    bytes.push((info.frame_register_offset << 4) | info.frame_register);
-    for code in &info.codes {
-        match code {
-            WinUnwindCode::PushNonVolatile { offset, reg } => {
-                bytes.extend_from_slice(&[*offset, (*reg << 4) | 0]);
-            }
-            WinUnwindCode::SetFramePointer { offset } => {
-                bytes.extend_from_slice(&[*offset, 3]);
-            }
-            WinUnwindCode::StackAlloc { offset, size } => {
-                if *size >= 8 && *size <= 128 {
-                    bytes.extend_from_slice(&[*offset, ((((*size - 8) / 8) as u8) << 4) | 2]);
-                } else if *size <= 524_280 {
-                    if *size % 8 != 0 {
-                        return Err("unaligned Windows stack allocation".into());
-                    }
-                    bytes.extend_from_slice(&[*offset, 1]);
-                    bytes.extend_from_slice(&((*size / 8) as u16).to_le_bytes());
-                } else {
-                    bytes.extend_from_slice(&[*offset, (1 << 4) | 1]);
-                    bytes.extend_from_slice(&size.to_le_bytes());
-                }
-            }
-            WinUnwindCode::SaveNonVolatile {
-                offset,
-                reg,
-                stack_offset,
-            }
-            | WinUnwindCode::SaveXmm {
-                offset,
-                reg,
-                stack_offset,
-            } => {
-                let (is_xmm, short_op, far_op, scale) = match code {
-                    WinUnwindCode::SaveNonVolatile { .. } => (false, 4, 5, 8u32),
-                    _ => (true, 8, 9, 16u32),
-                };
-                let _ = is_xmm;
-                if stack_offset % scale == 0 && stack_offset / scale <= u16::MAX as u32 {
-                    bytes.extend_from_slice(&[*offset, (*reg << 4) | short_op]);
-                    bytes.extend_from_slice(&((*stack_offset / scale) as u16).to_le_bytes());
-                } else {
-                    bytes.extend_from_slice(&[*offset, (*reg << 4) | far_op]);
-                    bytes.extend_from_slice(&stack_offset.to_le_bytes());
-                }
-            }
-        }
-    }
-    if nodes % 2 == 1 {
-        bytes.extend_from_slice(&[0, 0]);
-    }
-    Ok(bytes)
-}
-
-/// Cranelift's Windows unwinder records a virtual frame below `RBP` that omits
-/// fixed stack storage from the unwind stream. RtlUnwind needs the real stack
-/// pointer at every step, so rewrite the prologue description to the layout the
-/// generated code actually executes: `push rbp; mov rbp,rsp; sub rsp,S; saves`.
-fn rewrite_windows_unwind(original: &[u8], machine_code: &[u8]) -> Result<Vec<u8>, String> {
-    let mut info = decode_windows_unwind(original)?;
-    if info.frame_register != 5 {
-        return Err("unexpected Windows frame register".into());
-    }
-    if machine_code.len() < 4 || machine_code[0] != 0x55 || machine_code[1..4] != [0x48, 0x89, 0xe5]
-    {
-        return Err("unexpected Windows frame prologue".into());
-    }
-    let mut adjustments = Vec::new();
-    let mut cursor = 4usize;
-    loop {
-        if cursor + 7 <= machine_code.len()
-            && machine_code[cursor..cursor + 3] == [0x48, 0x81, 0xec]
-        {
-            let size = u32::from_le_bytes([
-                machine_code[cursor + 3],
-                machine_code[cursor + 4],
-                machine_code[cursor + 5],
-                machine_code[cursor + 6],
-            ]);
-            adjustments.push((cursor + 7, size));
-            cursor += 7;
-        } else if cursor + 4 <= machine_code.len()
-            && machine_code[cursor..cursor + 3] == [0x48, 0x83, 0xec]
-        {
-            adjustments.push((cursor + 4, u32::from(machine_code[cursor + 3])));
-            cursor += 4;
-        } else {
-            break;
-        }
-    }
-    let total_allocation: u32 = adjustments.iter().map(|(_, size)| *size).sum();
-    let clobber_size = u32::from(info.frame_register_offset) * 16;
-    if clobber_size > total_allocation {
-        return Err("Windows frame allocation is smaller than its clobber area".into());
-    }
-    let fixed_storage = total_allocation - clobber_size;
-    let mut codes = Vec::new();
-    for code in info.codes.drain(..) {
-        match code {
-            WinUnwindCode::SetFramePointer { .. } | WinUnwindCode::StackAlloc { .. } => {}
-            WinUnwindCode::SaveNonVolatile {
-                offset,
-                reg,
-                stack_offset,
-            } => codes.push(WinUnwindCode::SaveNonVolatile {
-                offset,
-                reg,
-                stack_offset: stack_offset + fixed_storage,
-            }),
-            WinUnwindCode::SaveXmm {
-                offset,
-                reg,
-                stack_offset,
-            } => codes.push(WinUnwindCode::SaveXmm {
-                offset,
-                reg,
-                stack_offset: stack_offset + fixed_storage,
-            }),
-            other => codes.push(other),
-        }
-    }
-    for (end, size) in adjustments {
-        codes.push(WinUnwindCode::StackAlloc {
-            offset: u8::try_from(end).map_err(|_| "Windows prologue is too long".to_string())?,
-            size,
-        });
-    }
-    codes.sort_by(|left, right| {
-        let offset = |code: &WinUnwindCode| match code {
-            WinUnwindCode::PushNonVolatile { offset, .. }
-            | WinUnwindCode::StackAlloc { offset, .. }
-            | WinUnwindCode::SetFramePointer { offset }
-            | WinUnwindCode::SaveNonVolatile { offset, .. }
-            | WinUnwindCode::SaveXmm { offset, .. } => *offset,
-        };
-        offset(right).cmp(&offset(left))
-    });
-    info.frame_register = 0;
-    info.frame_register_offset = 0;
-    info.codes = codes;
-    encode_windows_unwind(&info)
-}
-
-fn emit_windows_unwind(
-    product: &mut ObjectProduct,
-    functions: &[FunctionUnwind],
-) -> Result<(), String> {
-    if functions.is_empty() {
-        return Ok(());
-    }
-    let object = &mut product.object;
-    let xdata = object.add_section(Vec::new(), b".xdata".to_vec(), SectionKind::ReadOnlyData);
-    let pdata = object.add_section(Vec::new(), b".pdata".to_vec(), SectionKind::ReadOnlyData);
-    let xdata_symbol = object.section_symbol(xdata);
-    let flags = RelocationFlags::Generic {
-        kind: RelocationKind::ImageOffset,
-        encoding: RelocationEncoding::Generic,
-        size: 32,
-    };
-    for function in functions {
-        let unwind_offset = object.append_section_data(xdata, &function.bytes, 4);
-        let entry = object.append_section_data(pdata, &[0; 12], 4);
-        let symbol = product.functions[function.id]
-            .as_ref()
-            .ok_or_else(|| "missing function symbol for unwind info".to_string())?
-            .0;
-        for (offset, symbol, addend) in [
-            (entry, symbol, 0),
-            (entry + 4, symbol, i64::from(function.size)),
-            (
-                entry + 8,
-                xdata_symbol,
-                i64::try_from(unwind_offset).map_err(|_| "unwind section is too large")?,
-            ),
-        ] {
-            object
-                .add_relocation(
-                    pdata,
-                    Relocation {
-                        offset,
-                        symbol,
-                        addend,
-                        flags,
-                    },
-                )
-                .map_err(|error| format!("cannot emit unwind relocation: {error}"))?;
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn define_function(
     frontend: &Frontend,
@@ -744,8 +255,9 @@ fn define_function(
     module: &mut ObjectModule,
     function_id: FunctionId,
     function: &hir::Function,
-    windows_abi: bool,
-) -> Result<Option<FunctionUnwind>, String> {
+    unwind_policy: UnwindPolicy,
+    abi: &'static dyn Abi,
+) -> Result<Option<unwind::FunctionUnwind>, String> {
     let body = function
         .body
         .ok_or_else(|| frontend.error(function.offset, "missing function body"))?;
@@ -756,10 +268,12 @@ fn define_function(
     let id = *functions
         .get(function_id)
         .ok_or_else(|| frontend.error(function.offset, "missing function symbol"))?;
+    let function_plan = abi
+        .function_plan(module, &program.types, function_type, true)
+        .map_err(|message| frontend.error(function.offset, message))?;
     let mut context = module.make_context();
     context.func.name = UserFuncName::user(0, id.as_u32());
-    context.func.signature = function_signature(module, &program.types, function_type, true)
-        .map_err(|message| frontend.error(function.offset, message))?;
+    context.func.signature = function_plan.signature.clone();
 
     let mut label_names = Vec::new();
     collect_labels(program, body, &mut label_names);
@@ -813,69 +327,67 @@ fn define_function(
             labels,
             label_targets,
             label_base: function.label_base,
-            windows_abi,
+            abi,
+            result_plan: function_plan.result.clone(),
             result: function_type.result,
             return_pointer: None,
         };
 
-        let result_abi = aggregate_abi(&program.types, function_type.result)?;
-        let mut argument_index = 0usize;
-        if matches!(result_abi, Some(AggregateAbi::Indirect(_))) {
+        let mut argument_index = usize::from(function_plan.sret);
+        if function_plan.sret {
             emitter.return_pointer = Some(*arguments.first().ok_or_else(|| {
                 "aggregate-returning function is missing its return pointer".to_string()
             })?);
-            argument_index = 1;
         }
-        for (local, value) in function
-            .parameters
-            .iter()
-            .zip(arguments.iter().skip(argument_index))
-        {
+        for (local, plan) in function.parameters.iter().zip(&function_plan.parameters) {
             let slot = emitter.slot_for(*local)?;
             let ptr_type = emitter.ptr_ty();
             let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
             let ty = program.locals[*local].ty;
-            match aggregate_abi(&program.types, ty)? {
-                Some(AggregateAbi::Direct(size)) => {
-                    emitter.store_aggregate_bits(address, size, *value)?;
+            match plan {
+                ValuePlan::Scalar => {
+                    let value = *arguments
+                        .get(argument_index)
+                        .ok_or_else(|| "function is missing a parameter value".to_string())?;
+                    emitter.store_at(address, 0, ty, value)?;
+                    argument_index += 1;
                 }
-                Some(AggregateAbi::Indirect(size)) => {
-                    emitter.copy_bytes(address, 0, *value, 0, size)?;
+                ValuePlan::Direct { parts, .. } => {
+                    for part in parts {
+                        let value = *arguments.get(argument_index).ok_or_else(|| {
+                            "function is missing an aggregate parameter value".to_string()
+                        })?;
+                        emitter.store_aggregate_part(address, part, value)?;
+                        argument_index += 1;
+                    }
                 }
-                None => emitter.store_at(address, 0, ty, *value)?,
+                ValuePlan::Indirect { size } => {
+                    let value = *arguments.get(argument_index).ok_or_else(|| {
+                        "function is missing an indirect parameter value".to_string()
+                    })?;
+                    emitter.copy_bytes(address, 0, value, 0, *size)?;
+                    argument_index += 1;
+                }
             }
         }
-        if function_type.variadic {
+        if let Some(variadic) = &function_plan.variadic {
             let ptr_type = emitter.ptr_ty();
             let frame = emitter.builder.ins().get_frame_pointer(ptr_type);
-            let named_slots = argument_index + function_type.parameters.len();
-            let extra = arguments
-                .iter()
-                .skip(argument_index + function_type.parameters.len());
-            for (position, value) in (named_slots..4).zip(extra) {
-                let displacement = 16usize
-                    .checked_add(
-                        position
-                            .checked_mul(8)
-                            .ok_or("variadic home area is too large")?,
-                    )
-                    .and_then(|value| i64::try_from(value).ok())
-                    .ok_or("variadic home area is too large")?;
+            for spill in &variadic.spills {
+                let value = *arguments.get(spill.argument_index).ok_or_else(|| {
+                    "variadic function is missing a register-slot parameter".to_string()
+                })?;
+                let displacement = i64::try_from(spill.displacement)
+                    .map_err(|_| "variadic spill area is too large".to_string())?;
                 let displacement = emitter.builder.ins().iconst(ptr_type, displacement);
                 let home = emitter.builder.ins().iadd(frame, displacement);
                 emitter
                     .builder
                     .ins()
-                    .store(emitter.mem_flags, *value, home, 0);
+                    .store(emitter.mem_flags, value, home, 0);
             }
-            let displacement = 16usize
-                .checked_add(
-                    named_slots
-                        .checked_mul(8)
-                        .ok_or("variadic argument area is too large")?,
-                )
-                .and_then(|value| i64::try_from(value).ok())
-                .ok_or("variadic argument area is too large")?;
+            let displacement = i64::try_from(variadic.va_list_displacement)
+                .map_err(|_| "variadic argument area is too large".to_string())?;
             let displacement = emitter.builder.ins().iconst(ptr_type, displacement);
             let first_unnamed = emitter.builder.ins().iadd(frame, displacement);
             let hidden = function
@@ -901,24 +413,8 @@ fn define_function(
     let compiled = context
         .compiled_code()
         .ok_or_else(|| frontend.error(function.offset, "Cranelift produced no machine code"))?;
-    let size = u32::try_from(compiled.code_buffer().len())
-        .map_err(|_| frontend.error(function.offset, "function is too large"))?;
-    if !windows_abi {
-        return Ok(None);
-    }
-    let info = compiled.create_unwind_info(module.isa()).map_err(|error| {
-        frontend.error(
-            function.offset,
-            format!("cannot generate unwind info: {error}"),
-        )
-    })?;
-    let Some(UnwindInfo::WindowsX64(info)) = info else {
-        return Err(frontend.error(function.offset, "missing Windows x64 unwind info"));
-    };
-    let mut original = vec![0; info.emit_size()];
-    info.emit(&mut original);
-    let bytes = rewrite_windows_unwind(&original, compiled.code_buffer())?;
-    Ok(Some(FunctionUnwind { id, size, bytes }))
+    unwind::function_unwind(unwind_policy, module.isa(), id, compiled)
+        .map_err(|message| frontend.error(function.offset, message))
 }
 
 fn collect_labels(program: &hir::Program, statement: StmtId, labels: &mut Vec<String>) {
@@ -976,7 +472,8 @@ struct Emitter<'a, 'b> {
     labels: HashMap<String, Block>,
     label_targets: Vec<Block>,
     label_base: u64,
-    windows_abi: bool,
+    abi: &'static dyn Abi,
+    result_plan: ValuePlan,
     result: TypeId,
     return_pointer: Option<Value>,
 }
@@ -987,7 +484,7 @@ impl Emitter<'_, '_> {
     }
 
     fn ir_type(&self, ty: TypeId) -> Result<ir::Type, String> {
-        abi_type(self.module, &self.program.types, ty)
+        self.abi.scalar_type(self.module, &self.program.types, ty)
     }
 
     fn new_block(&mut self) -> Block {
@@ -1104,13 +601,17 @@ impl Emitter<'_, '_> {
         if self.terminated {
             return Ok(());
         }
-        match aggregate_abi(&self.program.types, result)? {
-            Some(AggregateAbi::Direct(size)) => {
-                let ty = integer_type_of_size(size)?;
-                let zero = self.builder.ins().iconst(ty, 0);
-                self.builder.ins().return_(&[zero]);
+        let plan = self.result_plan.clone();
+        match plan {
+            ValuePlan::Direct { parts, .. } => {
+                let mut values = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let zero = self.zero_value(part.ir_type);
+                    values.push(zero);
+                }
+                self.builder.ins().return_(&values);
             }
-            Some(AggregateAbi::Indirect(size)) => {
+            ValuePlan::Indirect { size } => {
                 let pointer = self.return_pointer.ok_or_else(|| {
                     self.frontend
                         .error(function.offset, "missing aggregate return pointer")
@@ -1118,18 +619,14 @@ impl Emitter<'_, '_> {
                 self.zero_range(pointer, 0, size)?;
                 self.builder.ins().return_(&[pointer]);
             }
-            None if self.program.types.is_void(result) => {
+            ValuePlan::Scalar if self.program.types.is_void(result) => {
                 self.builder.ins().return_(&[]);
             }
-            None => {
+            ValuePlan::Scalar => {
                 let ty = self
                     .ir_type(result)
                     .map_err(|message| self.frontend.error(function.offset, message))?;
-                let zero = match ty {
-                    types::F32 => self.builder.ins().f32const(0.0),
-                    types::F64 => self.builder.ins().f64const(0.0),
-                    _ => self.builder.ins().iconst(ty, 0),
-                };
+                let zero = self.zero_value(ty);
                 self.builder.ins().return_(&[zero]);
             }
         }
@@ -1360,21 +857,25 @@ impl Emitter<'_, '_> {
                 match value {
                     Some(value) if self.program.types.is_record(self.result) => {
                         let source = self.addr(value)?;
-                        let abi = aggregate_abi(&self.program.types, self.result)?
-                            .ok_or_else(|| "missing aggregate return ABI".to_string())?;
-                        match abi {
-                            AggregateAbi::Direct(size) => {
-                                let bits = self.load_aggregate_bits(source, size)?;
+                        match self.result_plan.clone() {
+                            ValuePlan::Direct { parts, .. } => {
+                                let mut values = Vec::with_capacity(parts.len());
+                                for part in &parts {
+                                    values.push(self.load_aggregate_part(source, part)?);
+                                }
                                 self.terminated = true;
-                                self.builder.ins().return_(&[bits]);
+                                self.builder.ins().return_(&values);
                             }
-                            AggregateAbi::Indirect(size) => {
+                            ValuePlan::Indirect { size } => {
                                 let destination = self.return_pointer.ok_or_else(|| {
                                     "missing aggregate return pointer".to_string()
                                 })?;
                                 self.copy_bytes(destination, 0, source, 0, size)?;
                                 self.terminated = true;
                                 self.builder.ins().return_(&[destination]);
+                            }
+                            ValuePlan::Scalar => {
+                                return Err("missing aggregate return ABI".into());
                             }
                         }
                     }
@@ -1797,33 +1298,49 @@ impl Emitter<'_, '_> {
             .load(ir_ty, self.mem_flags, address, offset))
     }
 
-    fn load_aggregate_bits(&mut self, address: Value, size: usize) -> Result<Value, String> {
-        let ir_ty = integer_type_of_size(size)?;
-        Ok(self.builder.ins().load(ir_ty, self.mem_flags, address, 0))
+    fn zero_value(&mut self, ty: ir::Type) -> Value {
+        match ty {
+            types::F32 => self.builder.ins().f32const(0.0),
+            types::F64 => self.builder.ins().f64const(0.0),
+            _ => self.builder.ins().iconst(ty, 0),
+        }
     }
 
-    fn store_aggregate_bits(
+    fn load_aggregate_part(&mut self, address: Value, part: &ValuePart) -> Result<Value, String> {
+        let offset =
+            i32::try_from(part.offset).map_err(|_| "aggregate offset is too large".to_string())?;
+        Ok(self
+            .builder
+            .ins()
+            .load(part.ir_type, self.mem_flags, address, offset))
+    }
+
+    fn store_aggregate_part(
         &mut self,
         address: Value,
-        size: usize,
+        part: &ValuePart,
         value: Value,
     ) -> Result<(), String> {
-        let ir_ty = integer_type_of_size(size)?;
         let actual = self.builder.func.dfg.value_type(value);
-        if actual != ir_ty {
+        if actual != part.ir_type {
             return Err(format!(
-                "aggregate return type mismatch: value is {actual:?}, expected {ir_ty:?}"
+                "aggregate type mismatch: value is {actual:?}, expected {:?}",
+                part.ir_type
             ));
         }
-        self.builder.ins().store(self.mem_flags, value, address, 0);
+        let offset =
+            i32::try_from(part.offset).map_err(|_| "aggregate offset is too large".to_string())?;
+        self.builder
+            .ins()
+            .store(self.mem_flags, value, address, offset);
         Ok(())
     }
 
-    fn extend_aggregate_bits(&mut self, bits: Value, size: usize) -> Result<Value, String> {
-        match size {
-            8 => Ok(bits),
-            1 | 2 | 4 => Ok(self.builder.ins().uextend(types::I64, bits)),
-            _ => Err(format!("invalid direct aggregate size {size}")),
+    fn extend_aggregate_bits(&mut self, bits: Value) -> Result<Value, String> {
+        match self.builder.func.dfg.value_type(bits) {
+            types::I8 | types::I16 | types::I32 => Ok(self.builder.ins().uextend(types::I64, bits)),
+            types::I64 => Ok(bits),
+            other => Err(format!("invalid direct aggregate slot type {other:?}")),
         }
     }
 
@@ -2612,146 +2129,154 @@ impl Emitter<'_, '_> {
                 .error(callee_expr.offset, "called object is not callable"));
         };
         let target = self.eval_scalar(callee)?;
-        let result_abi = aggregate_abi(&self.program.types, function_type.result)?;
-        let result_address = if result_abi.is_some() {
-            let size = self
-                .program
-                .types
-                .size_of(function_type.result)
-                .ok_or_else(|| "aggregate result has an incomplete type".to_string())?;
-            let align = self.program.types.align_of(function_type.result).max(1);
-            Some(self.temp_slot(size, align)?.1)
-        } else {
-            None
-        };
-        let setjmp_with_frame = arguments.len() == 1
-            && self.direct_function_name(callee).is_some_and(|name| {
-                matches!(
-                    name.as_str(),
-                    "setjmp"
-                        | "setjmpex"
-                        | "_setjmp"
-                        | "_setjmpex"
-                        | "__intrinsic_setjmp"
-                        | "__intrinsic_setjmpex"
-                )
-            });
-        let mut signature = self.module.make_signature();
-        let mut values = Vec::with_capacity(arguments.len());
-        let fixed = function_type.parameters.len();
-        if matches!(result_abi, Some(AggregateAbi::Indirect(_))) {
-            signature.params.push(AbiParam::new(self.ptr_ty()));
-            values.push(result_address.expect("allocated aggregate result"));
-        }
-        for (index, argument) in arguments.iter().enumerate() {
-            let argument_ty = self.ty(*argument);
-            if self.program.types.is_void(argument_ty)
-                || self.program.types.is_aggregate(argument_ty)
-                    && !self.program.types.is_record(argument_ty)
+        let argument_types: Vec<TypeId> = arguments
+            .iter()
+            .map(|argument| self.ty(*argument))
+            .collect();
+        for (argument, argument_ty) in arguments.iter().zip(&argument_types) {
+            if self.program.types.is_void(*argument_ty)
+                || self.program.types.is_aggregate(*argument_ty)
+                    && !self.program.types.is_record(*argument_ty)
             {
                 return Err(self.frontend.error(
                     self.program.expr(*argument).offset,
                     "cannot pass this argument by value",
                 ));
             }
-            let is_variadic = index >= fixed;
-            let argument_abi = aggregate_abi(&self.program.types, argument_ty)?;
-            if self.windows_abi && function_type.variadic && is_variadic {
-                // Windows x64 variadic arguments occupy one 8-byte positional slot
-                // each. Floating-point values are passed in the corresponding
-                // general-purpose register (their XMM copy is not what the UCRT
-                // va_arg reader consumes). Passing a bit-cast I64 slot here makes
-                // Cranelift assign exactly that register/stack layout.
-                signature.params.push(AbiParam::new(types::I64));
-                let value = match argument_abi {
-                    Some(AggregateAbi::Direct(size)) => {
-                        let source = self.addr(*argument)?;
-                        let bits = self.load_aggregate_bits(source, size)?;
-                        self.extend_aggregate_bits(bits, size)?
-                    }
-                    Some(AggregateAbi::Indirect(size)) => {
-                        let source = self.addr(*argument)?;
-                        let align = self.program.types.align_of(argument_ty).max(1);
-                        let (_, copy) = self.temp_slot(size, align)?;
-                        self.copy_bytes(copy, 0, source, 0, size)?;
-                        copy
-                    }
-                    None => {
-                        let value = self.eval_scalar(*argument)?;
-                        self.value_to_vararg_slot(value, argument_ty)?
-                    }
-                };
-                values.push(value);
-            } else {
-                match argument_abi {
-                    Some(AggregateAbi::Direct(size)) => {
-                        let source = self.addr(*argument)?;
-                        let bits = self.load_aggregate_bits(source, size)?;
-                        signature
-                            .params
-                            .push(AbiParam::new(integer_type_of_size(size)?));
-                        values.push(bits);
-                    }
-                    Some(AggregateAbi::Indirect(size)) => {
-                        let source = self.addr(*argument)?;
-                        let align = self.program.types.align_of(argument_ty).max(1);
-                        let (_, copy) = self.temp_slot(size, align)?;
-                        self.copy_bytes(copy, 0, source, 0, size)?;
-                        signature.params.push(AbiParam::new(self.ptr_ty()));
-                        values.push(copy);
-                    }
-                    None => {
+        }
+        let direct_name = self.direct_function_name(callee);
+        let plan = self.abi.call_plan(
+            self.module,
+            &self.program.types,
+            &function_type,
+            &argument_types,
+            direct_name.as_deref(),
+        )?;
+        let abi::CallPlan {
+            signature: raw_signature,
+            arguments: argument_plans,
+            result: result_plan,
+            sret,
+            hidden_arguments,
+        } = plan;
+        if argument_plans.len() != arguments.len() {
+            return Err(format!(
+                "ABI call plan has {} arguments for {} source arguments",
+                argument_plans.len(),
+                arguments.len()
+            ));
+        }
+        let result_address = if let Some(size) = result_plan.aggregate_size() {
+            let align = self.program.types.align_of(function_type.result).max(1);
+            Some(self.temp_slot(size, align)?.1)
+        } else {
+            None
+        };
+
+        let mut values = Vec::with_capacity(raw_signature.params.len());
+        if sret {
+            values.push(
+                result_address.ok_or_else(|| "missing aggregate result storage".to_string())?,
+            );
+        }
+        for (argument, argument_plan) in arguments.iter().zip(&argument_plans) {
+            let argument_ty = self.ty(*argument);
+            match argument_plan.kind {
+                CallArgumentKind::Normal => match &argument_plan.value {
+                    ValuePlan::Scalar => {
                         let value = self.eval_scalar(*argument)?;
                         let ir_ty = self.ir_type(argument_ty)?;
                         if self.builder.func.dfg.value_type(value) != ir_ty {
                             return Err("internal argument type mismatch".into());
                         }
-                        signature.params.push(AbiParam::new(ir_ty));
                         values.push(value);
                     }
+                    ValuePlan::Direct { parts, .. } => {
+                        let source = self.addr(*argument)?;
+                        for part in parts {
+                            values.push(self.load_aggregate_part(source, part)?);
+                        }
+                    }
+                    ValuePlan::Indirect { size } => {
+                        let source = self.addr(*argument)?;
+                        let align = self.program.types.align_of(argument_ty).max(1);
+                        let (_, copy) = self.temp_slot(*size, align)?;
+                        self.copy_bytes(copy, 0, source, 0, *size)?;
+                        values.push(copy);
+                    }
+                },
+                CallArgumentKind::VariadicSlot => match &argument_plan.value {
+                    ValuePlan::Scalar => {
+                        let value = self.eval_scalar(*argument)?;
+                        let value = self.abi.convert_variadic_scalar(
+                            &mut self.builder,
+                            &self.program.types,
+                            value,
+                            argument_ty,
+                        )?;
+                        values.push(value);
+                    }
+                    ValuePlan::Direct { parts, .. } => {
+                        if parts.len() != 1 {
+                            return Err(
+                                "variadic direct aggregate requires a single ABI part".into()
+                            );
+                        }
+                        let source = self.addr(*argument)?;
+                        let bits = self.load_aggregate_part(source, &parts[0])?;
+                        let value = self.extend_aggregate_bits(bits)?;
+                        values.push(value);
+                    }
+                    ValuePlan::Indirect { size } => {
+                        let source = self.addr(*argument)?;
+                        let align = self.program.types.align_of(argument_ty).max(1);
+                        let (_, copy) = self.temp_slot(*size, align)?;
+                        self.copy_bytes(copy, 0, source, 0, *size)?;
+                        values.push(copy);
+                    }
+                },
+            }
+        }
+        for hidden in hidden_arguments {
+            match hidden {
+                HiddenArgument::StackPointer => {
+                    let pointer_ty = self.ptr_ty();
+                    values.push(self.builder.ins().get_stack_pointer(pointer_ty));
                 }
             }
         }
-        if setjmp_with_frame {
-            // MSVC's x64 setjmp entry points are compiler intrinsics with an
-            // undocumented second argument: the caller's stack pointer before
-            // the call. The CRT stores it in `_JUMP_BUFFER.Frame`, and longjmp
-            // hands it to RtlUnwindEx. Pass the real stack pointer so longjmp
-            // can use the SEH-aware unwind path; the value is the RSP at this
-            // call site, which is exactly what the CRT intrinsic is given by
-            // MSVC-generated callers.
-            let pointer_ty = self.ptr_ty();
-            signature.params.push(AbiParam::new(pointer_ty));
-            values.push(self.builder.ins().get_stack_pointer(pointer_ty));
+        if values.len() != raw_signature.params.len() {
+            return Err(format!(
+                "ABI call plan expects {} physical arguments but lowered {}",
+                raw_signature.params.len(),
+                values.len()
+            ));
         }
-        match result_abi {
-            Some(AggregateAbi::Direct(size)) => signature
-                .returns
-                .push(AbiParam::new(integer_type_of_size(size)?)),
-            Some(AggregateAbi::Indirect(_)) => signature.returns.push(AbiParam::new(self.ptr_ty())),
-            None if !self.program.types.is_void(function_type.result) => signature
-                .returns
-                .push(AbiParam::new(self.ir_type(function_type.result)?)),
-            None => {}
-        }
-        let signature = self.builder.func.import_signature(signature);
+        let signature = self.builder.func.import_signature(raw_signature);
         let call = self.builder.ins().call_indirect(signature, target, &values);
-        match result_abi {
-            Some(AggregateAbi::Direct(size)) => {
-                let results = self.builder.inst_results(call);
-                let bits = *results
-                    .first()
-                    .ok_or_else(|| "aggregate call returned no value".to_string())?;
-                let address = result_address.expect("allocated aggregate result");
-                self.store_aggregate_bits(address, size, bits)?;
-                Ok(Some(address))
-            }
-            Some(AggregateAbi::Indirect(_)) => Ok(result_address),
-            None if self.program.types.is_void(function_type.result) => Ok(None),
-            None => {
+        match result_plan {
+            ValuePlan::Scalar if self.program.types.is_void(function_type.result) => Ok(None),
+            ValuePlan::Scalar => {
                 let results = self.builder.inst_results(call);
                 Ok(results.first().copied())
             }
+            ValuePlan::Direct { parts, .. } => {
+                let returned = self.builder.inst_results(call).to_vec();
+                if returned.len() != parts.len() {
+                    return Err(format!(
+                        "ABI call plan expects {} return parts but lowered {}",
+                        parts.len(),
+                        returned.len()
+                    ));
+                }
+                let address =
+                    result_address.ok_or_else(|| "missing aggregate result storage".to_string())?;
+                for (part, value) in parts.iter().zip(returned) {
+                    self.store_aggregate_part(address, part, value)?;
+                }
+                Ok(Some(address))
+            }
+            ValuePlan::Indirect { .. } => Ok(result_address),
         }
     }
 
@@ -2765,38 +2290,6 @@ impl Emitter<'_, '_> {
         match inner.kind {
             hir::ExprKind::Function(id) => Some(self.program.functions[id].name.clone()),
             _ => None,
-        }
-    }
-
-    fn value_to_vararg_slot(&mut self, value: Value, ty: TypeId) -> Result<Value, String> {
-        match self.program.types.kind(ty) {
-            TypeKind::Double => {
-                Ok(self
-                    .builder
-                    .ins()
-                    .bitcast(types::I64, MemFlagsData::new(), value))
-            }
-            TypeKind::Float => {
-                let bits = self
-                    .builder
-                    .ins()
-                    .bitcast(types::I32, MemFlagsData::new(), value);
-                Ok(self.builder.ins().uextend(types::I64, bits))
-            }
-            TypeKind::Pointer(_) | TypeKind::LongLong | TypeKind::ULongLong => Ok(value),
-            _ if self.program.types.is_integer(ty) => {
-                let actual = self.builder.func.dfg.value_type(value);
-                if actual == types::I64 {
-                    Ok(value)
-                } else if self.program.types.integer_width(ty) == Some(32)
-                    && self.program.types.is_unsigned(ty)
-                {
-                    Ok(self.builder.ins().uextend(types::I64, value))
-                } else {
-                    Ok(self.builder.ins().sextend(types::I64, value))
-                }
-            }
-            _ => Err("unsupported variadic argument".into()),
         }
     }
 }
