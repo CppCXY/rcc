@@ -14,6 +14,16 @@ fn compile(source: &Path, output: &Path, object_only: bool) -> Output {
     command.output().expect("run rcc")
 }
 
+fn compile_optimized(source: &Path, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rcc"))
+        .arg("-O2")
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .expect("run rcc")
+}
+
 fn success(output: &Output) {
     assert!(
         output.status.success(),
@@ -1456,6 +1466,352 @@ int main(void) {
     .unwrap();
 
     success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn optimizes_inline_calls_and_preserves_c_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("inline.c");
+    let executable = dir.path().join("inline.exe");
+    std::fs::write(
+        &input,
+        r#"static int side_effects;
+
+static int record(int value) {
+    side_effects += value;
+    return value * 2;
+}
+
+static int choose(int value) {
+    for (int i = 0; i < 4; i++) {
+        if (value == i)
+            return i * 10;
+    }
+    if (value < 0)
+        return -1;
+    return 7;
+}
+
+static int sum3(int a, int b, int c) {
+    return a + b + c;
+}
+
+static int mix(int *pointer, int value) {
+    int old = *pointer;
+    *pointer = value;
+    return old;
+}
+
+static int next_counter(void) {
+    static int counter = 5;
+    counter += 3;
+    return counter;
+}
+
+static int recursive_fib(int n) {
+    if (n < 2)
+        return n;
+    return recursive_fib(n - 1) + recursive_fib(n - 2);
+}
+
+static double add_double(double a, double b) {
+    return a + b;
+}
+
+static long long add_long(long long a, long long b, int c) {
+    return a + b + c;
+}
+
+static int *advance(int *pointer) {
+    return pointer + 1;
+}
+
+static int short_circuit(int value) {
+    if (value > 0 && record(value) > 0)
+        return 1;
+    if (value == 0 || record(10) > 0)
+        return 2;
+    return 3;
+}
+
+struct Pair {
+    int first;
+    int second;
+};
+
+static int pair_sum(int value) {
+    struct Pair pair;
+    pair.first = value;
+    pair.second = value + 1;
+    return pair.first + pair.second;
+}
+
+static int scan(int limit) {
+    int total = 0;
+    for (int i = 0; i < limit; i++) {
+        if (i == 2)
+            continue;
+        if (i == 5)
+            break;
+        total += i;
+    }
+    if (limit < 0)
+        return -1;
+    return total;
+}
+
+int main(void) {
+    int result = 0;
+    if (choose(2) != 20) result |= 1;
+    if (choose(9) != 7) result |= 2;
+    if (choose(-3) != -1) result |= 4;
+    if (sum3(1, 2, 3) != 6) result |= 8;
+    side_effects = 0;
+    int total = record(1) + record(2) + record(3);
+    if (total != 12 || side_effects != 6) result |= 16;
+    if (0 && record(4)) result |= 16384;
+    if (1 || record(5)) {
+    } else {
+        result |= 32768;
+    }
+    int conditional = 1 ? 7 : record(6);
+    if (conditional != 7 || side_effects != 6) result |= 65536;
+    int value = 10;
+    if (mix(&value, 20) != 10 || value != 20) result |= 32;
+    if (next_counter() != 8 || next_counter() != 11) result |= 64;
+    if (short_circuit(3) != 1) result |= 128;
+    if (short_circuit(0) != 2) result |= 256;
+    if (short_circuit(-1) != 2) result |= 512;
+    if (recursive_fib(10) != 55) result |= 1024;
+    if (add_double(1.5, 2.25) != 3.75) result |= 2048;
+    if (add_long(10000000000LL, 2LL, 3) != 10000000005LL) result |= 4096;
+    int values[3] = { 4, 5, 6 };
+    if (*advance(values) != 5) result |= 8192;
+    if (pair_sum(20) != 41) result |= 131072;
+    if (scan(6) != 8) result |= 262144;
+    if (scan(-1) != -1) result |= 524288;
+    return result;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile_optimized(&input, &executable));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn optimizes_goto_and_label_table_dispatch_soundly() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("dispatch.c");
+    let executable = dir.path().join("dispatch.exe");
+    std::fs::write(
+        &input,
+        r#"static int bump(int value) {
+    return value + 1;
+}
+
+static int classify(int value) {
+    for (int i = 0; i < 4; i++) {
+        if (value == i)
+            return i * 10;
+    }
+    if (value < 0)
+        return -1;
+    return 7;
+}
+
+static int dispatch_loop(int n) {
+    static const void *const table[2] = { &&step, &&done };
+    int state = 0;
+    int sum = 0;
+    goto *table[state];
+step: {
+        int local = bump(n);
+        int classified = classify(local);
+        sum += classified;
+        int nested = n + local;
+        sum += nested - local - n;
+        if (n > 0)
+            n--;
+        if (n > 0) {
+            state = 0;
+            goto *table[state];
+        }
+        state = 1;
+        goto *table[state];
+    }
+done:
+    return sum;
+}
+
+static int local_index_dispatch(int value) {
+    static const void *const table[2] = { &&zero, &&one };
+    int result = 0;
+    {
+        int index = value & 1;
+        goto *table[index];
+    }
+zero:
+    result = 10;
+    goto finished;
+one:
+    result = 20;
+    goto finished;
+finished:
+    return result;
+}
+
+static int conflicting_index_dispatch(int select, int value) {
+    static const void *const table[2] = { &&zero, &&one };
+    int result = 0;
+    int index = value & 1;
+    if (select == 0)
+        goto *table[0];
+    goto *table[index];
+zero:
+    result = 100;
+    goto finished;
+one:
+    result = 200;
+    goto finished;
+finished:
+    return result;
+}
+
+int main(void) {
+    int result = 0;
+    if (dispatch_loop(3) != 57) result |= 1;
+    if (dispatch_loop(0) != 10) result |= 2;
+    if (dispatch_loop(-1) != 0) result |= 4;
+    if (local_index_dispatch(0) != 10) result |= 8;
+    if (local_index_dispatch(1) != 20) result |= 16;
+    if (conflicting_index_dispatch(0, 1) != 100) result |= 32;
+    if (conflicting_index_dispatch(1, 0) != 100) result |= 64;
+    if (conflicting_index_dispatch(1, 1) != 200) result |= 128;
+    return result;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile_optimized(&input, &executable));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn optimizes_nonnegative_bounds_and_extending_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("ranges.c");
+    let executable = dir.path().join("ranges.exe");
+    std::fs::write(
+        &input,
+        r#"struct Value {
+    long long payload;
+    unsigned char tag;
+};
+
+struct Pair {
+    long long first;
+    long long second;
+};
+
+static int values[8] = { 0, 10, 20, 30, 40, 50, 60, 70 };
+
+static int masked_index(unsigned int value) {
+    int index = (int)((value >> 7) & 0xffu);
+    if (index < 8)
+        return values[index];
+    return -index;
+}
+
+static int conditional_local_index(int *base, int condition) {
+    int index = 0;
+    if (condition)
+        index = 1;
+    return base[index];
+}
+
+static int conditional_param_index(int *base, int value, int condition) {
+    if (condition)
+        value = 1;
+    return base[value];
+}
+
+static int tag_weight(const struct Value *value) {
+    unsigned char tag = value->tag;
+    int result = 0;
+    if (tag == 3)
+        result += 1;
+    if (tag == 19)
+        result += 2;
+    return result;
+}
+
+static int narrow_casts(void) {
+    signed char negative = -1;
+    unsigned char positive = 255;
+    int a = negative;
+    int b = positive;
+    if (a != -1)
+        return 1;
+    if (b != 255)
+        return 2;
+    long long c = a;
+    long long d = b;
+    if (c != -1)
+        return 3;
+    if (d != 255)
+        return 4;
+    return 0;
+}
+
+static long long distance(struct Pair *high, struct Pair *low) {
+    return high - low;
+}
+
+int main(void) {
+    int result = 0;
+    if (masked_index(1u << 31) != 0) result |= 1;
+    if (masked_index(7u << 7) != 70) result |= 2;
+    if (masked_index(8u << 7) != -8) result |= 4;
+    if (conditional_local_index(&values[0], 0) != 0) result |= 8;
+    if (conditional_local_index(&values[0], 1) != 10) result |= 16;
+    if (conditional_param_index(&values[2], -2, 0) != 0) result |= 32;
+    if (conditional_param_index(&values[2], -2, 1) != 30) result |= 64;
+    struct Value a;
+    struct Value b;
+    struct Value c;
+    a.payload = 1;
+    a.tag = 3;
+    b.payload = 2;
+    b.tag = 19;
+    c.payload = 3;
+    c.tag = 7;
+    if (tag_weight(&a) != 1 || tag_weight(&b) != 2 || tag_weight(&c) != 0)
+        result |= 128;
+    if (narrow_casts() != 0)
+        result |= 256;
+    struct Pair pairs[4];
+    for (int i = 0; i < 4; i++) {
+        pairs[i].first = i;
+        pairs[i].second = i * 2;
+    }
+    if (distance(&pairs[3], &pairs[1]) != 2)
+        result |= 512;
+    if (distance(&pairs[1], &pairs[3]) != -2)
+        result |= 1024;
+    return result;
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile_optimized(&input, &executable));
     let run = Command::new(executable).output().unwrap();
     assert_eq!(run.status.code(), Some(0));
 }

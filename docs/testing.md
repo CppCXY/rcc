@@ -37,6 +37,8 @@ compiles, links, and runs generated programs. Coverage includes:
   `longjmp`;
 - computed goto, label tables, dense switch tables, and deep left-associative
   expressions;
+- optimized inlining semantics, goto/computed-goto scope cleanup, deferred
+  label-table dispatch, and non-negative range/index optimizations at `-O2`;
 - type qualifiers, long double declarations, and target-sized integer types;
 - compilation and execution with an empty `PATH` and with `CC`, `CXX`,
   `RCC_LINKER`, and `RCC_DUMPBIN` removed, demonstrating that no external

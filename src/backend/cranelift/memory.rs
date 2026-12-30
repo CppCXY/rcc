@@ -294,6 +294,21 @@ impl Emitter<'_, '_> {
     ) -> Result<(), String> {
         let mem_flags = self.mem_flags.with_volatile(volatile);
         let mut offset = 0usize;
+        while offset + 16 <= size {
+            let value = self.builder.ins().load(
+                types::I8X16,
+                mem_flags,
+                source,
+                (source_offset + offset) as i32,
+            );
+            self.builder.ins().store(
+                mem_flags,
+                value,
+                destination,
+                (destination_offset + offset) as i32,
+            );
+            offset += 16;
+        }
         while offset + 8 <= size {
             let value = self.builder.ins().load(
                 types::I64,

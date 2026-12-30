@@ -149,6 +149,25 @@ impl Emitter<'_, '_> {
         })
     }
 
+    pub(super) fn extend_index_to_i64(
+        &mut self,
+        expression: ExprId,
+        value: Value,
+        from: TypeId,
+        at: usize,
+    ) -> Result<Value, String> {
+        if self.provably_nonnegative(expression) {
+            let actual = self.builder.func.dfg.value_type(value);
+            if actual == types::I64 {
+                return Ok(value);
+            }
+            if self.program.types.is_integer(from) && actual.bits() < 64 {
+                return Ok(self.builder.ins().uextend(types::I64, value));
+            }
+        }
+        self.extend_to_i64(value, from, at)
+    }
+
     pub(super) fn convert_integer_to_i64(
         &mut self,
         value: Value,
@@ -166,11 +185,13 @@ impl Emitter<'_, '_> {
 
     pub(super) fn scale_pointer_index(
         &mut self,
+        expression: ExprId,
         index: Value,
         index_ty: TypeId,
         pointer_ty: TypeId,
+        at: usize,
     ) -> Result<Value, String> {
-        let index = self.extend_to_i64(index, index_ty, 0)?;
+        let index = self.extend_index_to_i64(expression, index, index_ty, at)?;
         let size = self
             .program
             .types
@@ -185,6 +206,29 @@ impl Emitter<'_, '_> {
             let stride = self.builder.ins().iconst(types::I64, size as i64);
             self.builder.ins().imul(index, stride)
         })
+    }
+
+    /// Difference of two pointers to the same element type, in elements.
+    /// Pointer differences are exact multiples of the element size, so a
+    /// power-of-two element size only needs an arithmetic shift.
+    fn pointer_difference(&mut self, left: Value, right: Value, pointer_ty: TypeId) -> Value {
+        let difference = self.builder.ins().isub(left, right);
+        let Some(element) = self.program.types.pointee(pointer_ty) else {
+            return difference;
+        };
+        let size = self.program.types.size_of(element).unwrap_or(1);
+        if size <= 1 {
+            difference
+        } else if size.is_power_of_two() {
+            let shift = self
+                .builder
+                .ins()
+                .iconst(types::I64, size.trailing_zeros() as i64);
+            self.builder.ins().sshr(difference, shift)
+        } else {
+            let stride = self.builder.ins().iconst(types::I64, size as i64);
+            self.builder.ins().sdiv(difference, stride)
+        }
     }
 
     pub(super) fn integer_compare(&mut self, cc: IntCC, signed: bool) -> IntCC {
@@ -230,23 +274,15 @@ impl Emitter<'_, '_> {
         at: usize,
     ) -> Result<Value, String> {
         if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) {
-            let (_, address) = self.temp_slot(4, 4)?;
-            let left_ty = self.ty(left);
-            let value = self.eval_scalar(left)?;
-            let condition = self.truthy(value, left_ty)?;
             let right_block = self.new_block();
             let short_block = self.new_block();
             let merge_block = self.new_block();
+            let result = self.builder.append_block_param(merge_block, types::I32);
             if op == BinaryOp::LogicalAnd {
-                self.builder
-                    .ins()
-                    .brif(condition, right_block, &[], short_block, &[]);
+                self.branch_on_condition(left, right_block, short_block)?;
             } else {
-                self.builder
-                    .ins()
-                    .brif(condition, short_block, &[], right_block, &[]);
+                self.branch_on_condition(left, short_block, right_block)?;
             }
-            self.terminated = true;
             self.switch_to(short_block);
             let short_value = self
                 .builder
@@ -254,20 +290,19 @@ impl Emitter<'_, '_> {
                 .iconst(types::I32, i64::from(op == BinaryOp::LogicalOr));
             self.builder
                 .ins()
-                .store(self.mem_flags, short_value, address, 0);
-            self.jump_to(merge_block);
+                .jump(merge_block, &[BlockArg::from(short_value)]);
+            self.terminated = true;
             self.switch_to(right_block);
             let right_ty = self.ty(right);
             let right_value = self.eval_scalar(right)?;
             let truth = self.truthy(right_value, right_ty)?;
             let value = self.builder.ins().uextend(types::I32, truth);
-            self.builder.ins().store(self.mem_flags, value, address, 0);
-            self.jump_to(merge_block);
-            self.switch_to(merge_block);
-            return Ok(self
-                .builder
+            self.builder
                 .ins()
-                .load(types::I32, self.mem_flags, address, 0));
+                .jump(merge_block, &[BlockArg::from(value)]);
+            self.terminated = true;
+            self.switch_to(merge_block);
+            return Ok(result);
         }
 
         let left_ty = self.ty(left);
@@ -287,37 +322,13 @@ impl Emitter<'_, '_> {
                     && self.program.types.is_pointer(left_ty)
                     && self.program.types.is_pointer(right_ty)
                 {
-                    let difference = self.builder.ins().isub(left_value, right_value);
-                    let size = self
-                        .program
-                        .types
-                        .pointee(left_ty)
-                        .and_then(|element| self.program.types.size_of(element))
-                        .unwrap_or(1);
-                    return Ok(if size > 1 {
-                        let stride = self.builder.ins().iconst(types::I64, size as i64);
-                        self.builder.ins().sdiv(difference, stride)
-                    } else {
-                        difference
-                    });
+                    return Ok(self.pointer_difference(left_value, right_value, left_ty));
                 }
                 if self.program.types.is_pointer(result_ty) {
                     let left_pointer = self.program.types.is_pointer(left_ty);
                     let right_pointer = self.program.types.is_pointer(right_ty);
                     if left_pointer && right_pointer {
-                        let difference = self.builder.ins().isub(left_value, right_value);
-                        let size = self
-                            .program
-                            .types
-                            .pointee(left_ty)
-                            .and_then(|element| self.program.types.size_of(element))
-                            .unwrap_or(1);
-                        return Ok(if size > 1 {
-                            let stride = self.builder.ins().iconst(types::I64, size as i64);
-                            self.builder.ins().sdiv(difference, stride)
-                        } else {
-                            difference
-                        });
+                        return Ok(self.pointer_difference(left_value, right_value, left_ty));
                     }
                     let pointer = if left_pointer {
                         left_value
@@ -327,12 +338,13 @@ impl Emitter<'_, '_> {
                     if left_pointer && right_pointer {
                         unreachable!();
                     }
-                    let (index, index_ty) = if left_pointer {
-                        (right_value, right_ty)
+                    let (index_expression, index, index_ty) = if left_pointer {
+                        (right, right_value, right_ty)
                     } else {
-                        (left_value, left_ty)
+                        (left, left_value, left_ty)
                     };
-                    let scaled = self.scale_pointer_index(index, index_ty, result_ty)?;
+                    let scaled =
+                        self.scale_pointer_index(index_expression, index, index_ty, result_ty, at)?;
                     return Ok(if op == BinaryOp::Add {
                         self.builder.ins().iadd(pointer, scaled)
                     } else {
@@ -416,33 +428,43 @@ impl Emitter<'_, '_> {
             | BinaryOp::GreaterEqual
             | BinaryOp::Equal
             | BinaryOp::NotEqual => {
-                let comparison = if self.program.types.is_float(left_ty) {
-                    let cc = match op {
-                        BinaryOp::Less => FloatCC::LessThan,
-                        BinaryOp::LessEqual => FloatCC::LessThanOrEqual,
-                        BinaryOp::Greater => FloatCC::GreaterThan,
-                        BinaryOp::GreaterEqual => FloatCC::GreaterThanOrEqual,
-                        BinaryOp::Equal => FloatCC::Equal,
-                        _ => FloatCC::NotEqual,
-                    };
-                    self.builder.ins().fcmp(cc, left_value, right_value)
-                } else {
-                    let cc = match op {
-                        BinaryOp::Less => IntCC::SignedLessThan,
-                        BinaryOp::LessEqual => IntCC::SignedLessThanOrEqual,
-                        BinaryOp::Greater => IntCC::SignedGreaterThan,
-                        BinaryOp::GreaterEqual => IntCC::SignedGreaterThanOrEqual,
-                        BinaryOp::Equal => IntCC::Equal,
-                        _ => IntCC::NotEqual,
-                    };
-                    let signed = !self.program.types.is_pointer(left_ty)
-                        && !self.program.types.is_unsigned(left_ty);
-                    let cc = self.integer_compare(cc, signed);
-                    self.builder.ins().icmp(cc, left_value, right_value)
-                };
+                let comparison = self.compare_values(op, left_value, right_value, left_ty);
                 Ok(self.builder.ins().uextend(types::I32, comparison))
             }
             BinaryOp::LogicalAnd | BinaryOp::LogicalOr => unreachable!(),
+        }
+    }
+
+    pub(super) fn compare_values(
+        &mut self,
+        op: BinaryOp,
+        left_value: Value,
+        right_value: Value,
+        left_ty: TypeId,
+    ) -> Value {
+        if self.program.types.is_float(left_ty) {
+            let cc = match op {
+                BinaryOp::Less => FloatCC::LessThan,
+                BinaryOp::LessEqual => FloatCC::LessThanOrEqual,
+                BinaryOp::Greater => FloatCC::GreaterThan,
+                BinaryOp::GreaterEqual => FloatCC::GreaterThanOrEqual,
+                BinaryOp::Equal => FloatCC::Equal,
+                _ => FloatCC::NotEqual,
+            };
+            self.builder.ins().fcmp(cc, left_value, right_value)
+        } else {
+            let cc = match op {
+                BinaryOp::Less => IntCC::SignedLessThan,
+                BinaryOp::LessEqual => IntCC::SignedLessThanOrEqual,
+                BinaryOp::Greater => IntCC::SignedGreaterThan,
+                BinaryOp::GreaterEqual => IntCC::SignedGreaterThanOrEqual,
+                BinaryOp::Equal => IntCC::Equal,
+                _ => IntCC::NotEqual,
+            };
+            let signed =
+                !self.program.types.is_pointer(left_ty) && !self.program.types.is_unsigned(left_ty);
+            let cc = self.integer_compare(cc, signed);
+            self.builder.ins().icmp(cc, left_value, right_value)
         }
     }
 
@@ -464,7 +486,7 @@ impl Emitter<'_, '_> {
         if self.program.types.is_pointer(target_ty) {
             let old = self.load_location(destination, target_ty)?;
             let right = self.eval_scalar(value)?;
-            let scaled = self.scale_pointer_index(right, self.ty(value), target_ty)?;
+            let scaled = self.scale_pointer_index(value, right, self.ty(value), target_ty, at)?;
             let new = if op == BinaryOp::Add {
                 self.builder.ins().iadd(old, scaled)
             } else {

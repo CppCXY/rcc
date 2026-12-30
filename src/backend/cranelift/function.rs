@@ -35,6 +35,18 @@ pub(super) fn define_function(
 
     let mut label_names = Vec::new();
     collect_labels(program, body, &mut label_names);
+    let mut label_scopes = HashSet::new();
+    let mut active_scopes = Vec::new();
+    collect_label_scopes(program, body, &mut active_scopes, &mut label_scopes);
+    let mut label_depths = HashMap::new();
+    collect_label_depths(program, body, 0, &mut label_depths);
+    let deferred_table_indices = deferred_table_indices(
+        program,
+        promotion,
+        body,
+        &label_scopes,
+        &function.parameters,
+    );
     let mut builder_context = FunctionBuilderContext::new();
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
@@ -95,6 +107,7 @@ pub(super) fn define_function(
                     block,
                     index,
                     targets,
+                    deferred_index: deferred_table_indices.get(&global).copied(),
                 },
             );
         }
@@ -110,6 +123,7 @@ pub(super) fn define_function(
             builder,
             slots: HashMap::new(),
             variables: HashMap::new(),
+            local_bounds: HashMap::new(),
             computed_goto: None,
             table_dispatches,
             generic_computed_goto_used: false,
@@ -118,7 +132,13 @@ pub(super) fn define_function(
             terminated: false,
             break_targets: Vec::new(),
             continue_targets: Vec::new(),
+            break_scope_depths: Vec::new(),
+            continue_scope_depths: Vec::new(),
             labels,
+            label_depths,
+            label_scopes,
+            lexical_scopes: Vec::new(),
+            scoped_locals: Vec::new(),
             label_targets,
             label_base: function.label_base,
             abi,
@@ -149,8 +169,6 @@ pub(super) fn define_function(
                 .scalar_type(emitter.module, &program.types, local_data.ty)
                 .map_err(|message| frontend.error(local_data.offset, message))?;
             let variable = emitter.builder.declare_var(ir_ty);
-            let zero = emitter.zero_value(ir_ty);
-            emitter.builder.def_var(variable, zero);
             emitter.variables.insert(local, variable);
         }
 
@@ -285,11 +303,13 @@ pub(super) fn define_function(
             }
         }
 
+        emitter.compute_local_bounds(&promotion.local_writes, &promotion.local_write_invalid);
         emitter.statement(body)?;
         emitter.finish(function, result)?;
         emitter.finish_computed_goto()?;
         emitter.builder.seal_all_blocks();
         emitter.builder.finalize(target);
+        cleanup::eliminate_dead_block_params(&mut context.func);
     }
     module.define_function(id, &mut context).map_err(|error| {
         frontend.error(
@@ -341,4 +361,291 @@ fn collect_labels(program: &hir::Program, statement: StmtId, labels: &mut Vec<St
         StmtKind::Switch { body, .. } => collect_labels(program, *body, labels),
         StmtKind::Label(name) => labels.push(name.clone()),
     }
+}
+
+fn collect_label_scopes(
+    program: &hir::Program,
+    statement: StmtId,
+    active: &mut Vec<StmtId>,
+    scopes: &mut HashSet<StmtId>,
+) {
+    match &program.stmt(statement).kind {
+        StmtKind::Block(statements) => {
+            active.push(statement);
+            for &child in statements {
+                collect_label_scopes(program, child, active, scopes);
+            }
+            active.pop();
+        }
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_label_scopes(program, *then_branch, active, scopes);
+            if let Some(else_branch) = else_branch {
+                collect_label_scopes(program, *else_branch, active, scopes);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+            collect_label_scopes(program, *body, active, scopes);
+        }
+        StmtKind::For { init, body, .. } => {
+            active.push(statement);
+            if let Some(init) = init {
+                collect_label_scopes(program, *init, active, scopes);
+            }
+            collect_label_scopes(program, *body, active, scopes);
+            active.pop();
+        }
+        StmtKind::Switch { body, .. } => {
+            collect_label_scopes(program, *body, active, scopes);
+        }
+        StmtKind::Label(name) => {
+            if name.starts_with(crate::opt::INLINE_END_LABEL_PREFIX) {
+                // Synthetic inline labels are only direct goto targets, so
+                // they do not need protection from computed gotos. Direct
+                // gotos use the target's lexical depth instead.
+            } else {
+                scopes.extend(active.iter().copied());
+            }
+        }
+        StmtKind::Decl(_)
+        | StmtKind::Expr(_)
+        | StmtKind::Goto(_)
+        | StmtKind::ComputedGoto(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Return(_)
+        | StmtKind::Empty => {}
+    }
+}
+
+fn collect_label_depths(
+    program: &hir::Program,
+    statement: StmtId,
+    depth: usize,
+    depths: &mut HashMap<String, usize>,
+) {
+    match &program.stmt(statement).kind {
+        StmtKind::Block(statements) => {
+            for &child in statements {
+                collect_label_depths(program, child, depth + 1, depths);
+            }
+        }
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_label_depths(program, *then_branch, depth, depths);
+            if let Some(else_branch) = else_branch {
+                collect_label_depths(program, *else_branch, depth, depths);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+            collect_label_depths(program, *body, depth, depths);
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(init) = init {
+                collect_label_depths(program, *init, depth + 1, depths);
+            }
+            collect_label_depths(program, *body, depth + 1, depths);
+        }
+        StmtKind::Switch { body, .. } => {
+            collect_label_depths(program, *body, depth, depths);
+        }
+        StmtKind::Label(name) => {
+            depths.insert(name.clone(), depth);
+        }
+        StmtKind::Decl(_)
+        | StmtKind::Expr(_)
+        | StmtKind::Goto(_)
+        | StmtKind::ComputedGoto(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Return(_)
+        | StmtKind::Empty => {}
+    }
+}
+
+fn collect_protected_locals(
+    program: &hir::Program,
+    statement: StmtId,
+    active: &mut Vec<StmtId>,
+    label_scopes: &HashSet<StmtId>,
+    protected: &mut HashSet<LocalId>,
+) {
+    match &program.stmt(statement).kind {
+        StmtKind::Block(statements) => {
+            active.push(statement);
+            for &child in statements {
+                collect_protected_locals(program, child, active, label_scopes, protected);
+            }
+            active.pop();
+        }
+        StmtKind::Decl(declarations) => {
+            if active
+                .last()
+                .is_some_and(|scope| label_scopes.contains(scope))
+            {
+                protected.extend(declarations.iter().map(|(local, _)| *local));
+            }
+        }
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_protected_locals(program, *then_branch, active, label_scopes, protected);
+            if let Some(else_branch) = else_branch {
+                collect_protected_locals(program, *else_branch, active, label_scopes, protected);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+            collect_protected_locals(program, *body, active, label_scopes, protected);
+        }
+        StmtKind::For { init, body, .. } => {
+            active.push(statement);
+            if let Some(init) = init {
+                collect_protected_locals(program, *init, active, label_scopes, protected);
+            }
+            collect_protected_locals(program, *body, active, label_scopes, protected);
+            active.pop();
+        }
+        StmtKind::Switch { body, .. } => {
+            collect_protected_locals(program, *body, active, label_scopes, protected);
+        }
+        StmtKind::Expr(_)
+        | StmtKind::Label(_)
+        | StmtKind::Goto(_)
+        | StmtKind::ComputedGoto(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Return(_)
+        | StmtKind::Empty => {}
+    }
+}
+
+fn deferred_index_expression(
+    program: &hir::Program,
+    expression: ExprId,
+    promoted: &HashSet<LocalId>,
+    protected: &HashSet<LocalId>,
+) -> bool {
+    match &program.expr(expression).kind {
+        hir::ExprKind::Int(_) => true,
+        hir::ExprKind::Local(local) => {
+            protected.contains(local)
+                && promoted.contains(local)
+                && program.types.is_integer(program.locals[*local].ty)
+        }
+        hir::ExprKind::Cast(inner) => {
+            deferred_index_expression(program, *inner, promoted, protected)
+        }
+        hir::ExprKind::Unary { op, operand } => {
+            matches!(
+                op,
+                UnaryOp::Plus | UnaryOp::Negate | UnaryOp::BitNot | UnaryOp::LogicalNot
+            ) && deferred_index_expression(program, *operand, promoted, protected)
+        }
+        hir::ExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::Less
+                    | BinaryOp::LessEqual
+                    | BinaryOp::Greater
+                    | BinaryOp::GreaterEqual
+                    | BinaryOp::Equal
+                    | BinaryOp::NotEqual
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+            ) && deferred_index_expression(program, *left, promoted, protected)
+                && deferred_index_expression(program, *right, promoted, protected)
+        }
+        _ => false,
+    }
+}
+
+fn expressions_equivalent(program: &hir::Program, left: ExprId, right: ExprId) -> bool {
+    if left == right {
+        return true;
+    }
+    let left_node = program.expr(left);
+    let right_node = program.expr(right);
+    if left_node.ty != right_node.ty {
+        return false;
+    }
+    match (&left_node.kind, &right_node.kind) {
+        (hir::ExprKind::Int(a), hir::ExprKind::Int(b)) => a == b,
+        (hir::ExprKind::Local(a), hir::ExprKind::Local(b)) => a == b,
+        (hir::ExprKind::Cast(a), hir::ExprKind::Cast(b)) => expressions_equivalent(program, *a, *b),
+        (
+            hir::ExprKind::Unary {
+                op: left_op,
+                operand: left_operand,
+            },
+            hir::ExprKind::Unary {
+                op: right_op,
+                operand: right_operand,
+            },
+        ) => left_op == right_op && expressions_equivalent(program, *left_operand, *right_operand),
+        (
+            hir::ExprKind::Binary {
+                op: left_op,
+                left: left_left,
+                right: left_right,
+            },
+            hir::ExprKind::Binary {
+                op: right_op,
+                left: right_left,
+                right: right_right,
+            },
+        ) => {
+            left_op == right_op
+                && expressions_equivalent(program, *left_left, *right_left)
+                && expressions_equivalent(program, *left_right, *right_right)
+        }
+        _ => false,
+    }
+}
+
+fn deferred_table_indices(
+    program: &hir::Program,
+    promotion: &FunctionAnalysis,
+    body: StmtId,
+    label_scopes: &HashSet<StmtId>,
+    parameters: &[LocalId],
+) -> HashMap<GlobalId, ExprId> {
+    let mut protected = parameters.iter().copied().collect::<HashSet<_>>();
+    let mut active = Vec::new();
+    collect_protected_locals(program, body, &mut active, label_scopes, &mut protected);
+    let promoted = promotion
+        .declared
+        .iter()
+        .copied()
+        .filter(|local| !promotion.address_taken.contains(local))
+        .collect::<HashSet<_>>();
+    let mut deferred = HashMap::new();
+    for (global, uses) in &promotion.table_dispatch_uses {
+        let Some(&first) = uses.first() else {
+            continue;
+        };
+        if !deferred_index_expression(program, first, &promoted, &protected) {
+            continue;
+        }
+        if uses
+            .iter()
+            .all(|&expression| expressions_equivalent(program, first, expression))
+        {
+            deferred.insert(*global, first);
+        }
+    }
+    deferred
 }

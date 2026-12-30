@@ -14,10 +14,11 @@ impl Emitter<'_, '_> {
         }
         match statement.kind {
             StmtKind::Block(statements) => {
+                self.push_scope(id);
                 for statement in statements {
                     self.statement(statement)?;
                 }
-                Ok(())
+                self.end_scope()
             }
             StmtKind::Decl(declarations) => {
                 for (local, initializer) in declarations {
@@ -25,8 +26,9 @@ impl Emitter<'_, '_> {
                         continue;
                     }
                     if let Some(variable) = self.variables.get(&local).copied() {
+                        self.register_scoped_local(local);
+                        let ty = self.program.locals[local].ty;
                         if let Some(initializer) = initializer {
-                            let ty = self.program.locals[local].ty;
                             self.initialize_variable(variable, ty, &initializer)?;
                         }
                         continue;
@@ -53,11 +55,7 @@ impl Emitter<'_, '_> {
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let merge_block = self.new_block();
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, then_block, &[], else_block, &[]);
-                self.terminated = true;
+                self.branch_on_condition(condition, then_block, else_block)?;
                 self.switch_to(then_block);
                 self.statement(then_branch)?;
                 self.jump_to(merge_block);
@@ -70,44 +68,46 @@ impl Emitter<'_, '_> {
                 Ok(())
             }
             StmtKind::While { condition, body } => {
+                let scope_depth = self.lexical_scopes.len();
                 let condition_block = self.new_block();
                 let body_block = self.new_block();
                 let end_block = self.new_block();
                 self.jump_to(condition_block);
                 self.switch_to(condition_block);
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, body_block, &[], end_block, &[]);
-                self.terminated = true;
+                self.branch_on_condition(condition, body_block, end_block)?;
                 self.switch_to(body_block);
                 self.break_targets.push(end_block);
+                self.break_scope_depths.push(scope_depth);
                 self.continue_targets.push(condition_block);
+                self.continue_scope_depths.push(scope_depth);
                 self.statement(body)?;
                 self.break_targets.pop();
+                self.break_scope_depths.pop();
                 self.continue_targets.pop();
+                self.continue_scope_depths.pop();
                 self.jump_to(condition_block);
                 self.switch_to(end_block);
                 Ok(())
             }
             StmtKind::DoWhile { body, condition } => {
+                let scope_depth = self.lexical_scopes.len();
                 let body_block = self.new_block();
                 let condition_block = self.new_block();
                 let end_block = self.new_block();
                 self.jump_to(body_block);
                 self.switch_to(body_block);
                 self.break_targets.push(end_block);
+                self.break_scope_depths.push(scope_depth);
                 self.continue_targets.push(condition_block);
+                self.continue_scope_depths.push(scope_depth);
                 self.statement(body)?;
                 self.break_targets.pop();
+                self.break_scope_depths.pop();
                 self.continue_targets.pop();
+                self.continue_scope_depths.pop();
                 self.jump_to(condition_block);
                 self.switch_to(condition_block);
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, body_block, &[], end_block, &[]);
-                self.terminated = true;
+                self.branch_on_condition(condition, body_block, end_block)?;
                 self.switch_to(end_block);
                 Ok(())
             }
@@ -117,6 +117,8 @@ impl Emitter<'_, '_> {
                 step,
                 body,
             } => {
+                let outer_scope_depth = self.lexical_scopes.len();
+                self.push_scope(id);
                 if let Some(init) = init {
                     self.statement(init)?;
                 }
@@ -127,20 +129,21 @@ impl Emitter<'_, '_> {
                 self.jump_to(condition_block);
                 self.switch_to(condition_block);
                 if let Some(condition) = condition {
-                    let condition = self.condition(condition)?;
-                    self.builder
-                        .ins()
-                        .brif(condition, body_block, &[], end_block, &[]);
+                    self.branch_on_condition(condition, body_block, end_block)?;
                 } else {
                     self.builder.ins().jump(body_block, &[]);
+                    self.terminated = true;
                 }
-                self.terminated = true;
                 self.switch_to(body_block);
                 self.break_targets.push(end_block);
+                self.break_scope_depths.push(outer_scope_depth);
                 self.continue_targets.push(step_block);
+                self.continue_scope_depths.push(outer_scope_depth + 1);
                 self.statement(body)?;
                 self.break_targets.pop();
+                self.break_scope_depths.pop();
                 self.continue_targets.pop();
+                self.continue_scope_depths.pop();
                 self.jump_to(step_block);
                 self.switch_to(step_block);
                 if let Some(step) = step {
@@ -148,7 +151,7 @@ impl Emitter<'_, '_> {
                 }
                 self.jump_to(condition_block);
                 self.switch_to(end_block);
-                Ok(())
+                self.end_scope()
             }
             StmtKind::Switch {
                 value,
@@ -158,8 +161,9 @@ impl Emitter<'_, '_> {
             } => {
                 let end_block = self.new_block();
                 let value_type = self.ty(value);
+                let value_expression = value;
                 let value = self.eval_scalar(value)?;
-                let value = self.convert_integer_to_i64(value, value_type, 0)?;
+                let value = self.extend_index_to_i64(value_expression, value, value_type, 0)?;
                 self.switch_statement(value, &cases, default.as_deref(), body, end_block)
             }
             StmtKind::Label(name) => {
@@ -175,6 +179,11 @@ impl Emitter<'_, '_> {
                     .labels
                     .get(&name)
                     .ok_or_else(|| format!("undefined label {name}"))?;
+                let depth = *self
+                    .label_depths
+                    .get(&name)
+                    .ok_or_else(|| format!("missing depth for label {name}"))?;
+                self.kill_locals_deeper_than(depth)?;
                 self.jump_to(block);
                 Ok(())
             }
@@ -190,15 +199,20 @@ impl Emitter<'_, '_> {
                                 dispatch.block,
                                 dispatch.index,
                                 dispatch.targets.len(),
+                                dispatch.deferred_index,
                             )
                         })
                     },
                 );
-                if let Some((index_expression, block, variable, length)) = table_dispatch {
-                    let index_ty = self.ty(index_expression);
-                    let index = self.eval_scalar(index_expression)?;
-                    let index = self.table_dispatch_index(index, index_ty, length)?;
-                    self.builder.def_var(variable, index);
+                if let Some((index_expression, block, variable, length, deferred)) = table_dispatch
+                {
+                    if deferred.is_none() {
+                        let index_ty = self.ty(index_expression);
+                        let index = self.eval_scalar(index_expression)?;
+                        let index = self.table_dispatch_index(index, index_ty, length)?;
+                        self.builder.def_var(variable, index);
+                    }
+                    self.kill_scopes_without_labels()?;
                     self.jump_to(block);
                     return Ok(());
                 }
@@ -216,6 +230,7 @@ impl Emitter<'_, '_> {
                 })?;
                 self.generic_computed_goto_used = true;
                 self.builder.def_var(dispatch.index, index);
+                self.kill_scopes_without_labels()?;
                 self.jump_to(dispatch.block);
                 Ok(())
             }
@@ -224,6 +239,11 @@ impl Emitter<'_, '_> {
                     .break_targets
                     .last()
                     .ok_or_else(|| "break outside a breakable statement".to_string())?;
+                let depth = *self
+                    .break_scope_depths
+                    .last()
+                    .ok_or_else(|| "break target has no lexical scope".to_string())?;
+                self.kill_scopes_after(depth)?;
                 self.jump_to(target);
                 Ok(())
             }
@@ -232,6 +252,11 @@ impl Emitter<'_, '_> {
                     .continue_targets
                     .last()
                     .ok_or_else(|| "continue outside a loop".to_string())?;
+                let depth = *self
+                    .continue_scope_depths
+                    .last()
+                    .ok_or_else(|| "continue target has no lexical scope".to_string())?;
+                self.kill_scopes_after(depth)?;
                 self.jump_to(target);
                 Ok(())
             }
@@ -329,9 +354,12 @@ impl Emitter<'_, '_> {
         }
         let body_block = self.new_block();
         self.switch_to(body_block);
+        let scope_depth = self.lexical_scopes.len();
         self.break_targets.push(end_block);
+        self.break_scope_depths.push(scope_depth);
         self.statement(body)?;
         self.break_targets.pop();
+        self.break_scope_depths.pop();
         self.jump_to(end_block);
         self.switch_to(end_block);
         Ok(())
@@ -351,15 +379,23 @@ impl Emitter<'_, '_> {
                     dispatch.block,
                     dispatch.index,
                     dispatch.targets.clone(),
+                    dispatch.deferred_index,
                 )
             })
             .collect::<Vec<_>>();
         table_dispatches.sort_by_key(|(global, ..)| *global);
-        for (_, block, index_variable, targets) in table_dispatches {
+        for (_, block, index_variable, targets, deferred) in table_dispatches {
             self.switch_to(block);
             if targets.is_empty() {
                 self.jump_to(trap);
             } else {
+                let index = if let Some(expression) = deferred {
+                    let expression_ty = self.ty(expression);
+                    let value = self.eval_scalar(expression)?;
+                    self.table_dispatch_index(value, expression_ty, targets.len())?
+                } else {
+                    self.builder.use_var(index_variable)
+                };
                 let target_calls = targets
                     .iter()
                     .map(|target| self.builder.func.dfg.block_call(*target, &[]))
@@ -368,7 +404,6 @@ impl Emitter<'_, '_> {
                 let table = self
                     .builder
                     .create_jump_table(JumpTableData::new(default, &target_calls));
-                let index = self.builder.use_var(index_variable);
                 self.builder.ins().br_table(index, table);
                 self.terminated = true;
             }

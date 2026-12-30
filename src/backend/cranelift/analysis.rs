@@ -1,14 +1,20 @@
 use super::*;
 
 /// Per-function facts gathered before lowering: scalar locals that may stay in
-/// SSA, computed-goto usage, and global accesses used to prove label tables
-/// immutable.
+/// SSA, their recorded writes for range analysis, computed-goto usage and
+/// dispatch indices, and global accesses used to prove label tables immutable.
 pub(super) struct FunctionAnalysis {
     pub(super) declared: Vec<LocalId>,
     pub(super) address_taken: HashSet<LocalId>,
     pub(super) computed_goto: bool,
     pub(super) safe_table_uses: HashSet<GlobalId>,
     pub(super) other_global_uses: HashSet<GlobalId>,
+    /// Values written to promoted scalar locals. Used to derive conservative
+    /// non-negative bounds that survive through local variables.
+    pub(super) local_writes: HashMap<LocalId, Vec<ExprId>>,
+    pub(super) local_write_invalid: HashSet<LocalId>,
+    /// Index expressions used by recognized computed-goto table dispatches.
+    pub(super) table_dispatch_uses: HashMap<GlobalId, Vec<ExprId>>,
 }
 
 pub(super) fn label_table_dispatch(
@@ -35,6 +41,39 @@ fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local
             || matches!(types.kind(local.ty), TypeKind::Float | TypeKind::Double))
 }
 
+fn scalar_initializer_value(
+    program: &hir::Program,
+    local: LocalId,
+    initializer: &Initializer,
+) -> Option<ExprId> {
+    if initializer.ops.len() != 1 {
+        return None;
+    }
+    let expected = program.locals[local].ty;
+    match &initializer.ops[0] {
+        InitOp::Store {
+            offset: 0,
+            ty,
+            value,
+        }
+        | InitOp::Copy {
+            offset: 0,
+            ty,
+            value,
+        } if *ty == expected => Some(*value),
+        _ => None,
+    }
+}
+
+fn assigned_local(program: &hir::Program, expression: ExprId) -> Option<LocalId> {
+    match &program.expr(expression).kind {
+        hir::ExprKind::Local(local) => Some(*local),
+        hir::ExprKind::Cast(inner) => assigned_local(program, *inner),
+        hir::ExprKind::Comma(expressions) => assigned_local(program, *expressions.last()?),
+        _ => None,
+    }
+}
+
 pub(super) fn analyze_function(
     program: &hir::Program,
     function: &hir::Function,
@@ -51,12 +90,18 @@ pub(super) fn analyze_function(
         computed_goto: false,
         safe_table_uses: HashSet::new(),
         other_global_uses: HashSet::new(),
+        local_writes: HashMap::new(),
+        local_write_invalid: HashSet::new(),
+        table_dispatch_uses: HashMap::new(),
     };
     let mut declared = HashSet::new();
     for &local in &function.parameters {
         if local_can_be_promoted(&program.types, &program.locals[local]) && declared.insert(local) {
             promotion.declared.push(local);
         }
+        // A parameter starts with a value chosen by the caller, so treating
+        // later writes as the only possible values would be unsound.
+        promotion.local_write_invalid.insert(local);
     }
 
     let Some(body) = function.body else {
@@ -86,6 +131,19 @@ pub(super) fn analyze_function(
                                 promotion.declared.push(*local);
                             }
                             if let Some(initializer) = initializer {
+                                if local_can_be_promoted(&program.types, &program.locals[*local]) {
+                                    if let Some(value) =
+                                        scalar_initializer_value(program, *local, initializer)
+                                    {
+                                        promotion
+                                            .local_writes
+                                            .entry(*local)
+                                            .or_default()
+                                            .push(value);
+                                    } else {
+                                        promotion.local_write_invalid.insert(*local);
+                                    }
+                                }
                                 for op in &initializer.ops {
                                     match op {
                                         InitOp::Store { value, .. }
@@ -105,6 +163,11 @@ pub(super) fn analyze_function(
                         promotion.computed_goto = true;
                         if let Some((global, index)) = label_table_dispatch(program, *expression) {
                             promotion.safe_table_uses.insert(global);
+                            promotion
+                                .table_dispatch_uses
+                                .entry(global)
+                                .or_default()
+                                .push(index);
                             tasks.push(Task::Expression(index));
                         } else {
                             tasks.push(Task::Expression(*expression));
@@ -197,7 +260,22 @@ pub(super) fn analyze_function(
                         tasks.push(Task::Expression(*left));
                         tasks.push(Task::Expression(*right));
                     }
-                    hir::ExprKind::Assign { target, value, .. } => {
+                    hir::ExprKind::Assign {
+                        op, target, value, ..
+                    } => {
+                        if let hir::ExprKind::Local(local) = program.expr(*target).kind {
+                            if op.is_none() {
+                                promotion
+                                    .local_writes
+                                    .entry(local)
+                                    .or_default()
+                                    .push(*value);
+                            } else {
+                                promotion.local_write_invalid.insert(local);
+                            }
+                        } else if let Some(local) = assigned_local(program, *target) {
+                            promotion.local_write_invalid.insert(local);
+                        }
                         tasks.push(Task::Expression(*target));
                         tasks.push(Task::Expression(*value));
                     }
@@ -216,6 +294,9 @@ pub(super) fn analyze_function(
                         }
                     }
                     hir::ExprKind::IncDec { target, .. } => {
+                        if let Some(local) = assigned_local(program, *target) {
+                            promotion.local_write_invalid.insert(local);
+                        }
                         tasks.push(Task::Expression(*target));
                     }
                     hir::ExprKind::VaStart { list }

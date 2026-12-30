@@ -32,6 +32,7 @@ src/
   frontend/       preprocessing integration and parsing
   lower/          semantic checks and direct CST-to-HIR lowering
   ir/             arena HIR and interned type table
+  opt/            target-independent HIR optimizations (inlining)
   backend/        Backend trait, ABI plans, Cranelift backend, unwind encoders
   driver/         command-line parsing and compilation orchestration
 ```
@@ -131,9 +132,22 @@ libraries with newly compiled sources.
 
 ## Optimization layering
 
-rcc does not currently have a separate optimization directory. Cranelift
-provides general SSA construction, GVN, LICM, and register allocation. rcc is
-responsible for HIR and ABI-related lowering decisions.
+Optimization is split between target-independent HIR passes and Cranelift. The
+driver runs the HIR optimizer after lowering when optimization is enabled;
+`-O0` skips it. Cranelift then provides general SSA construction, optimization,
+instruction selection, and register allocation.
+
+`src/opt/` currently contains an inliner for small direct calls within one
+translation unit. Candidate functions must have scalar parameters and result,
+must be non-variadic, and must not use switches, labels, computed goto,
+varargs, or setjmp. Their bodies must be small and have modest automatic
+storage. The candidate's own body is not rewritten, so inlining is one level
+deep and recursive calls stay out-of-line. Each inlined call gets a result
+local and remapped automatic locals; returns become an assignment to the result
+followed by a jump to a synthetic end label, while static locals keep their
+static storage. Calls are only hoisted from expression positions that are
+guaranteed to execute, so short-circuit and conditional evaluation order is
+preserved.
 
 Current rcc-side optimizations include:
 
@@ -141,14 +155,23 @@ Current rcc-side optimizations include:
   imported functions;
 - dense `switch` lowering to `br_table`;
 - promotion of non-address-taken scalar locals to SSA values and registers;
+- branch-oriented lowering of conditions, short-circuit operators, and
+  conditional expressions, with constant conditions folded at the branch;
+- lexical-scope lifetime cleanup and depth-based local cleanup at direct and
+  computed gotos, plus removal of dead SSA block parameters after SSA building;
+- non-negative integer bounds derived from constant evaluation and bounded
+  local writes, used to zero-extend provably non-negative indexes, widening
+  casts, and switch values;
+- native extending loads for widening casts of narrow memory lvalues, and
+  arithmetic shifts for pointer differences with power-of-two element sizes;
 - a shared dispatcher for computed goto, with direct-index dispatch for
-  read-only static tables of label addresses.
+  read-only static tables of label addresses and hoisting of pure dispatch
+  index expressions into that dispatcher.
 
-New target-independent HIR transformations should not be added to a generic
-optimization grab-bag. A dedicated `src/opt/` module and pass manager should be
-introduced once several such transformations exist, such as inlining, constant
-folding, or CFG simplification. Rules specific to one lowering case belong in
-the relevant lowering or pass module and should be covered by focused tests.
+Because computed-goto interpreter loops keep many local stack addresses live,
+rcc disables Cranelift LICM for a translation unit that contains computed goto.
+This avoids hoisting those stack-address calculations to the loop preheader,
+where they would increase register pressure more than LICM saves.
 
 ## Compatibility model and differences
 

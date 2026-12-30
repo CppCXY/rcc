@@ -4,6 +4,7 @@ mod driver;
 mod frontend;
 mod ir;
 mod lower;
+mod opt;
 mod platform;
 
 fn main() -> std::process::ExitCode {

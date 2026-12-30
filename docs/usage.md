@@ -107,7 +107,9 @@ Optimization options are mapped to Cranelift's optimization levels:
 | `-Os`, `-Oz` | `speed_and_size` |
 
 The `-O1`, `-O2`, `-O3`, and `-Og` spellings do not request different
-Cranelift levels. rcc-specific lowering optimizations are described in
+Cranelift levels. At `-O0`, rcc also skips its HIR inlining pass; all other
+optimization levels run it before Cranelift code generation. rcc-specific
+lowering and optimization behavior is described in
 [Design](design.md#optimization-layering).
 
 ### Diagnostics

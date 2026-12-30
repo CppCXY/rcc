@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{
-    self, Block, InstBuilder, JumpTableData, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
-    TrapCode, UserFuncName, Value,
+    self, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, StackSlot, StackSlotData,
+    StackSlotKind, TrapCode, UserFuncName, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -28,6 +28,7 @@ use super::{Backend, Options};
 
 mod analysis;
 mod calls;
+mod cleanup;
 mod emitter;
 mod expressions;
 mod function;
@@ -75,6 +76,20 @@ fn object(
     flags
         .set("opt_level", &options.opt_level)
         .map_err(|error| format!("invalid optimization level: {error}"))?;
+    // Computed-goto dispatch loops are huge irreducible loops with many local
+    // stack slots. Hoisting their address computations to the loop preheader
+    // keeps dozens of stack addresses live across the interpreter iteration,
+    // which costs far more in spills than LICM recovers. Keep LICM enabled
+    // everywhere else in the translation unit.
+    let has_computed_goto = program
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, StmtKind::ComputedGoto(_)));
+    if has_computed_goto {
+        flags
+            .set("enable_licm", "false")
+            .map_err(|error| format!("cannot disable LICM: {error}"))?;
+    }
     if abi.frame_pointer_required() {
         flags
             .set("preserve_frame_pointers", "true")

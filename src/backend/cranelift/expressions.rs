@@ -6,12 +6,6 @@ impl Emitter<'_, '_> {
     // Expressions
     // -----------------------------------------------------------------
 
-    pub(super) fn condition(&mut self, expression: ExprId) -> Result<Value, String> {
-        let ty = self.ty(expression);
-        let value = self.eval_scalar(expression)?;
-        self.truthy(value, ty)
-    }
-
     pub(super) fn truthy(&mut self, value: Value, ty: TypeId) -> Result<Value, String> {
         Ok(match self.program.types.kind(ty) {
             TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
@@ -34,6 +28,131 @@ impl Emitter<'_, '_> {
             }
             _ => self.builder.ins().icmp_imm_s(IntCC::NotEqual, value, 0),
         })
+    }
+
+    /// Emit a conditional branch for `expression`, short-circuiting logical
+    /// operators and conditional expressions directly instead of materializing
+    /// a 0/1 value and testing it again.
+    pub(super) fn branch_on_condition(
+        &mut self,
+        expression: ExprId,
+        true_block: Block,
+        false_block: Block,
+    ) -> Result<(), String> {
+        match self.expr(expression).kind {
+            hir::ExprKind::Int(value) => {
+                let target = if value != 0 { true_block } else { false_block };
+                self.builder.ins().jump(target, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+            hir::ExprKind::Float(value) => {
+                let target = if value != 0.0 {
+                    true_block
+                } else {
+                    false_block
+                };
+                self.builder.ins().jump(target, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+            hir::ExprKind::Binary {
+                op: BinaryOp::LogicalAnd,
+                left,
+                right,
+            } => {
+                let check_right = self.new_block();
+                self.branch_on_condition(left, check_right, false_block)?;
+                self.switch_to(check_right);
+                self.branch_on_condition(right, true_block, false_block)
+            }
+            hir::ExprKind::Binary {
+                op: BinaryOp::LogicalOr,
+                left,
+                right,
+            } => {
+                let check_right = self.new_block();
+                self.branch_on_condition(left, true_block, check_right)?;
+                self.switch_to(check_right);
+                self.branch_on_condition(right, true_block, false_block)
+            }
+            hir::ExprKind::Unary {
+                op: UnaryOp::LogicalNot,
+                operand,
+            } => self.branch_on_condition(operand, false_block, true_block),
+            hir::ExprKind::Binary {
+                op: BinaryOp::NotEqual,
+                left,
+                right,
+            } if self.is_zero_constant(right) => {
+                self.branch_on_condition(left, true_block, false_block)
+            }
+            hir::ExprKind::Binary {
+                op: BinaryOp::NotEqual,
+                left,
+                right,
+            } if self.is_zero_constant(left) => {
+                self.branch_on_condition(right, true_block, false_block)
+            }
+            hir::ExprKind::Binary {
+                op: BinaryOp::Equal,
+                left,
+                right,
+            } if self.is_zero_constant(right) => {
+                self.branch_on_condition(left, false_block, true_block)
+            }
+            hir::ExprKind::Binary {
+                op: BinaryOp::Equal,
+                left,
+                right,
+            } if self.is_zero_constant(left) => {
+                self.branch_on_condition(right, false_block, true_block)
+            }
+            hir::ExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinaryOp::Less
+                        | BinaryOp::LessEqual
+                        | BinaryOp::Greater
+                        | BinaryOp::GreaterEqual
+                        | BinaryOp::Equal
+                        | BinaryOp::NotEqual
+                ) =>
+            {
+                let left_ty = self.ty(left);
+                let left_value = self.eval_scalar(left)?;
+                let right_value = self.eval_scalar(right)?;
+                let condition = self.compare_values(op, left_value, right_value, left_ty);
+                self.builder
+                    .ins()
+                    .brif(condition, true_block, &[], false_block, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+            hir::ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let then_block = self.new_block();
+                let else_block = self.new_block();
+                self.branch_on_condition(condition, then_block, else_block)?;
+                self.switch_to(then_block);
+                self.branch_on_condition(then_expr, true_block, false_block)?;
+                self.switch_to(else_block);
+                self.branch_on_condition(else_expr, true_block, false_block)
+            }
+            _ => {
+                let ty = self.ty(expression);
+                let value = self.eval_scalar(expression)?;
+                let condition = self.truthy(value, ty)?;
+                self.builder
+                    .ins()
+                    .brif(condition, true_block, &[], false_block, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn eval(&mut self, expression: ExprId) -> Result<Option<Value>, String> {
@@ -108,11 +227,7 @@ impl Emitter<'_, '_> {
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let merge_block = self.new_block();
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, then_block, &[], else_block, &[]);
-                self.terminated = true;
+                self.branch_on_condition(condition, then_block, else_block)?;
                 self.switch_to(then_block);
                 self.eval_void(then_expr)?;
                 self.jump_to(merge_block);
@@ -186,8 +301,34 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Decay(inner) | hir::ExprKind::AddressOf(inner) => self.addr(inner)?,
             hir::ExprKind::Cast(inner) => {
                 let inner_ty = self.ty(inner);
-                let value = self.eval_scalar(inner)?;
-                self.convert_scalar(value, inner_ty, ty, at)?
+                if let Some(value) = self.extended_memory_load(inner, inner_ty, ty)? {
+                    value
+                } else {
+                    let value = self.eval_scalar(inner)?;
+                    let can_zero_extend = self.program.types.is_integer(inner_ty)
+                        && self.program.types.is_integer(ty)
+                        && !self.program.types.is_unsigned(inner_ty)
+                        && !matches!(self.program.types.kind(inner_ty), TypeKind::Bool)
+                        && !matches!(self.program.types.kind(ty), TypeKind::Bool)
+                        && self
+                            .program
+                            .types
+                            .integer_width(inner_ty)
+                            .zip(self.program.types.integer_width(ty))
+                            .is_some_and(|(from, to)| from < to)
+                        && self.provably_nonnegative(inner);
+                    if can_zero_extend {
+                        let target = self.ir_type(ty)?;
+                        let actual = self.builder.func.dfg.value_type(value);
+                        if actual != target && actual.bits() < target.bits() {
+                            self.builder.ins().uextend(target, value)
+                        } else {
+                            self.convert_scalar(value, inner_ty, ty, at)?
+                        }
+                    } else {
+                        self.convert_scalar(value, inner_ty, ty, at)?
+                    }
+                }
             }
             hir::ExprKind::Unary { op, operand } => {
                 let operand_ty = self.ty(operand);
@@ -225,36 +366,25 @@ impl Emitter<'_, '_> {
                 else_expr,
             } => {
                 let ir_ty = self.ir_type(ty)?;
-                let size =
-                    self.program.types.size_of(ty).ok_or_else(|| {
-                        self.frontend.error(at, "conditional has incomplete type")
-                    })?;
-                let align = self.program.types.align_of(ty).clamp(1, 16);
-                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    u32::try_from(size).map_err(|_| "conditional result is too large")?,
-                    align.trailing_zeros() as u8,
-                ));
-                let pointer = self.ptr_ty();
-                let address = self.builder.ins().stack_addr(pointer, slot, 0);
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let merge_block = self.new_block();
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, then_block, &[], else_block, &[]);
-                self.terminated = true;
+                let result = self.builder.append_block_param(merge_block, ir_ty);
+                self.branch_on_condition(condition, then_block, else_block)?;
                 self.switch_to(then_block);
                 let value = self.eval_scalar(then_expr)?;
-                self.builder.ins().store(self.mem_flags, value, address, 0);
-                self.jump_to(merge_block);
+                self.builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::from(value)]);
+                self.terminated = true;
                 self.switch_to(else_block);
                 let value = self.eval_scalar(else_expr)?;
-                self.builder.ins().store(self.mem_flags, value, address, 0);
-                self.jump_to(merge_block);
+                self.builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::from(value)]);
+                self.terminated = true;
                 self.switch_to(merge_block);
-                self.builder.ins().load(ir_ty, self.mem_flags, address, 0)
+                result
             }
             hir::ExprKind::Comma(expressions) => {
                 for expression in &expressions[..expressions.len().saturating_sub(1)] {
@@ -323,9 +453,11 @@ impl Emitter<'_, '_> {
                         self.frontend
                             .error(node.offset, "subscripted type has no size")
                     })?;
-                let index_ty = self.ty(index);
-                let index = self.eval_scalar(index)?;
-                let index = self.extend_to_i64(index, index_ty, node.offset)?;
+                let index_expr = index;
+                let index_ty = self.ty(index_expr);
+                let index_value = self.eval_scalar(index_expr)?;
+                let index =
+                    self.extend_index_to_i64(index_expr, index_value, index_ty, node.offset)?;
                 let offset = if element_size == 1 {
                     index
                 } else {
@@ -354,11 +486,7 @@ impl Emitter<'_, '_> {
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let merge_block = self.new_block();
-                let condition = self.condition(condition)?;
-                self.builder
-                    .ins()
-                    .brif(condition, then_block, &[], else_block, &[]);
-                self.terminated = true;
+                self.branch_on_condition(condition, then_block, else_block)?;
                 self.switch_to(then_block);
                 let source = self.addr(then_expr)?;
                 let volatile = self
@@ -392,6 +520,373 @@ impl Emitter<'_, '_> {
             _ => Err(self
                 .frontend
                 .error(node.offset, "expression is not addressable")),
+        }
+    }
+
+    fn integer_mask(width: u32) -> u128 {
+        if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        }
+    }
+
+    /// Evaluate constant integer expressions to their raw bit patterns. This
+    /// is deliberately limited to side-effect-free integer operations used by
+    /// masks and shift counts; anything else returns `None`.
+    fn constant_integer_bits(&self, expression: ExprId) -> Option<u128> {
+        let node = self.program.expr(expression);
+        let ty = node.ty;
+        if !self.program.types.is_integer(ty) {
+            return None;
+        }
+        let width = self.program.types.integer_width(ty)?;
+        let mask = Self::integer_mask(width);
+        match &node.kind {
+            hir::ExprKind::Int(value) => Some((*value as u128) & mask),
+            hir::ExprKind::Float(_) => None,
+            hir::ExprKind::Cast(inner) => {
+                let from = self.ty(*inner);
+                if !self.program.types.is_integer(from) {
+                    return None;
+                }
+                let from_width = self.program.types.integer_width(from)?;
+                let bits = self.constant_integer_bits(*inner)?;
+                let from_mask = Self::integer_mask(from_width);
+                let bits = bits & from_mask;
+                if matches!(self.program.types.kind(ty), TypeKind::Bool) {
+                    return Some(u128::from(bits != 0));
+                }
+                if from_width < width && !self.program.types.is_unsigned(from) {
+                    let sign = 1u128 << (from_width - 1);
+                    if bits & sign != 0 {
+                        return Some((bits | !from_mask) & mask);
+                    }
+                }
+                Some(bits & mask)
+            }
+            hir::ExprKind::Unary { op, operand } => {
+                let bits = self.constant_integer_bits(*operand)?;
+                match op {
+                    UnaryOp::Plus => Some(bits & mask),
+                    UnaryOp::Negate => Some(bits.wrapping_neg() & mask),
+                    UnaryOp::BitNot => Some((!bits) & mask),
+                    UnaryOp::LogicalNot => Some(u128::from(bits == 0)),
+                }
+            }
+            hir::ExprKind::Binary { op, left, right } => {
+                let left_bits = self.constant_integer_bits(*left)?;
+                let right_bits = self.constant_integer_bits(*right)?;
+                match op {
+                    BinaryOp::Add => Some(left_bits.wrapping_add(right_bits) & mask),
+                    BinaryOp::Subtract => Some(left_bits.wrapping_sub(right_bits) & mask),
+                    BinaryOp::Multiply => Some(left_bits.wrapping_mul(right_bits) & mask),
+                    BinaryOp::BitAnd => Some((left_bits & right_bits) & mask),
+                    BinaryOp::BitOr => Some((left_bits | right_bits) & mask),
+                    BinaryOp::BitXor => Some((left_bits ^ right_bits) & mask),
+                    BinaryOp::ShiftLeft => {
+                        if right_bits >= u128::from(width) {
+                            return None;
+                        }
+                        Some((left_bits << right_bits as u32) & mask)
+                    }
+                    BinaryOp::ShiftRight => {
+                        if right_bits >= u128::from(width) {
+                            return None;
+                        }
+                        let count = right_bits as u32;
+                        let left_ty = self.ty(*left);
+                        if self.program.types.is_unsigned(left_ty) {
+                            Some((left_bits & mask) >> count)
+                        } else {
+                            let left_width = self.program.types.integer_width(left_ty)?;
+                            let left_mask = Self::integer_mask(left_width);
+                            let value = if left_width >= 128 {
+                                left_bits as i128
+                            } else if left_bits & (1u128 << (left_width - 1)) != 0 {
+                                (left_bits | !left_mask) as i128
+                            } else {
+                                left_bits as i128
+                            };
+                            Some(((value >> count) as u128) & mask)
+                        }
+                    }
+                    BinaryOp::Equal => Some(u128::from(left_bits == right_bits)),
+                    BinaryOp::NotEqual => Some(u128::from(left_bits != right_bits)),
+                    BinaryOp::LogicalAnd => Some(u128::from(left_bits != 0 && right_bits != 0)),
+                    BinaryOp::LogicalOr => Some(u128::from(left_bits != 0 || right_bits != 0)),
+                    BinaryOp::Divide
+                    | BinaryOp::Remainder
+                    | BinaryOp::Less
+                    | BinaryOp::LessEqual
+                    | BinaryOp::Greater
+                    | BinaryOp::GreaterEqual => None,
+                }
+            }
+            hir::ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let condition = self.constant_integer_bits(*condition)?;
+                let chosen = if condition != 0 {
+                    *then_expr
+                } else {
+                    *else_expr
+                };
+                Some(self.constant_integer_bits(chosen)? & mask)
+            }
+            hir::ExprKind::Comma(expressions) => self.constant_integer_bits(*expressions.last()?),
+            _ => None,
+        }
+    }
+
+    /// A conservative non-negative upper bound for an integer expression.
+    /// This chooses zero-extension for indexes that are provably non-negative;
+    /// failing the proof keeps the signed conversion.
+    fn nonnegative_bound(&self, expression: ExprId) -> Option<u128> {
+        let node = self.program.expr(expression);
+        let ty = node.ty;
+        if !self.program.types.is_integer(ty) {
+            return None;
+        }
+        let width = self.program.types.integer_width(ty)?;
+        let unsigned = self.program.types.is_unsigned(ty);
+        let unsigned_max = Self::integer_mask(width);
+        let signed_max = if width == 0 {
+            0
+        } else {
+            (1u128 << (width - 1)) - 1
+        };
+        let result = if let Some(bits) = self.constant_integer_bits(expression) {
+            if unsigned || bits & (1u128 << (width - 1)) == 0 {
+                Some(bits)
+            } else {
+                None
+            }
+        } else {
+            match &node.kind {
+                hir::ExprKind::Local(local) => {
+                    if let Some(bound) = self.local_bounds.get(local) {
+                        Some(*bound)
+                    } else if unsigned {
+                        Some(unsigned_max)
+                    } else {
+                        None
+                    }
+                }
+                hir::ExprKind::Cast(inner) => {
+                    if matches!(self.program.types.kind(ty), TypeKind::Bool) {
+                        Some(1)
+                    } else {
+                        let source_ty = self.ty(*inner);
+                        if !self.program.types.is_integer(source_ty) {
+                            return None;
+                        }
+                        let inner_bound = self.nonnegative_bound(*inner);
+                        if unsigned {
+                            match inner_bound {
+                                Some(bound) if bound <= unsigned_max => Some(bound),
+                                _ => Some(unsigned_max),
+                            }
+                        } else {
+                            inner_bound.filter(|bound| *bound <= signed_max)
+                        }
+                    }
+                }
+                hir::ExprKind::Unary { op, operand } => match op {
+                    UnaryOp::Plus => self
+                        .nonnegative_bound(*operand)
+                        .map(|bound| bound.min(unsigned_max)),
+                    UnaryOp::LogicalNot => Some(1),
+                    UnaryOp::Negate | UnaryOp::BitNot => None,
+                },
+                hir::ExprKind::Binary { op, left, right } => match op {
+                    BinaryOp::BitAnd => {
+                        match (
+                            self.nonnegative_bound(*left),
+                            self.nonnegative_bound(*right),
+                        ) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        }
+                    }
+                    BinaryOp::ShiftRight => {
+                        let left_ty = self.ty(*left);
+                        let left_width = self.program.types.integer_width(left_ty)?;
+                        let left_bound = self.nonnegative_bound(*left)?;
+                        let count = self.constant_integer_bits(*right)?;
+                        if count >= u128::from(left_width) {
+                            None
+                        } else {
+                            Some(left_bound >> count as u32)
+                        }
+                    }
+                    BinaryOp::BitOr | BinaryOp::BitXor => {
+                        let left_bound = self.nonnegative_bound(*left)?;
+                        let right_bound = self.nonnegative_bound(*right)?;
+                        let highest = left_bound.max(right_bound);
+                        let bits = 128 - highest.leading_zeros();
+                        if bits >= 128 {
+                            None
+                        } else {
+                            Some((1u128 << bits) - 1)
+                        }
+                    }
+                    BinaryOp::Less
+                    | BinaryOp::LessEqual
+                    | BinaryOp::Greater
+                    | BinaryOp::GreaterEqual
+                    | BinaryOp::Equal
+                    | BinaryOp::NotEqual
+                    | BinaryOp::LogicalAnd
+                    | BinaryOp::LogicalOr => Some(1),
+                    BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::Divide
+                    | BinaryOp::Remainder
+                    | BinaryOp::ShiftLeft => None,
+                },
+                hir::ExprKind::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => Some(
+                    self.nonnegative_bound(*then_expr)?
+                        .max(self.nonnegative_bound(*else_expr)?),
+                ),
+                hir::ExprKind::Comma(expressions) => self.nonnegative_bound(*expressions.last()?),
+                _ => None,
+            }
+        };
+        if unsigned {
+            Some(result.unwrap_or(unsigned_max).min(unsigned_max))
+        } else {
+            result.filter(|bound| *bound <= signed_max)
+        }
+    }
+
+    pub(super) fn provably_nonnegative(&self, expression: ExprId) -> bool {
+        self.nonnegative_bound(expression).is_some()
+    }
+
+    /// Derive conservative bounds for promoted scalar locals. A local gets a
+    /// bound only when every known write to it is provably bounded; this
+    /// survives through variables such as Lua's `ra = RA(i)` and `b = ...`.
+    pub(super) fn compute_local_bounds(
+        &mut self,
+        writes: &HashMap<LocalId, Vec<ExprId>>,
+        invalid: &HashSet<LocalId>,
+    ) {
+        let candidates = self
+            .variables
+            .keys()
+            .copied()
+            .filter(|local| {
+                !invalid.contains(local)
+                    && writes.get(local).is_some_and(|values| !values.is_empty())
+                    && self
+                        .program
+                        .types
+                        .is_integer(self.program.locals[*local].ty)
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..=candidates.len() {
+            let mut next = HashMap::new();
+            for &local in &candidates {
+                let ty = self.program.locals[local].ty;
+                let Some(width) = self.program.types.integer_width(ty) else {
+                    continue;
+                };
+                let max = if self.program.types.is_unsigned(ty) {
+                    Self::integer_mask(width)
+                } else {
+                    (1u128 << (width - 1)) - 1
+                };
+                let mut bound = 0u128;
+                let mut valid = true;
+                for &value in &writes[&local] {
+                    match self.nonnegative_bound(value) {
+                        Some(value) => bound = bound.max(value),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid && bound <= max {
+                    next.insert(local, bound);
+                }
+            }
+            if next == self.local_bounds {
+                break;
+            }
+            self.local_bounds = next;
+        }
+    }
+
+    /// Load a narrow integer lvalue directly with a widening load when a cast
+    /// immediately extends it. This avoids emitting a narrow load whose value
+    /// is also used elsewhere followed by a separate extension.
+    fn extended_memory_load(
+        &mut self,
+        expression: ExprId,
+        from: TypeId,
+        to: TypeId,
+    ) -> Result<Option<Value>, String> {
+        if !self.program.types.is_integer(from) || !self.program.types.is_integer(to) {
+            return Ok(None);
+        }
+        if matches!(self.program.types.kind(from), TypeKind::Bool)
+            || matches!(self.program.types.kind(to), TypeKind::Bool)
+        {
+            return Ok(None);
+        }
+        let (Some(from_width), Some(to_width)) = (
+            self.program.types.integer_width(from),
+            self.program.types.integer_width(to),
+        ) else {
+            return Ok(None);
+        };
+        if from_width >= to_width || !matches!(from_width, 8 | 16 | 32) {
+            return Ok(None);
+        }
+        let addressable = matches!(
+            self.program.expr(expression).kind,
+            hir::ExprKind::Deref(_)
+                | hir::ExprKind::Member { .. }
+                | hir::ExprKind::Index { .. }
+                | hir::ExprKind::Global(_)
+        );
+        if !addressable {
+            return Ok(None);
+        }
+        let address = self.addr(expression)?;
+        let flags = self.mem_flags_for(from);
+        let target = self.ir_type(to)?;
+        let unsigned = self.program.types.is_unsigned(from);
+        let value = match (from_width, unsigned) {
+            (8, true) => self.builder.ins().uload8(target, flags, address, 0),
+            (8, false) => self.builder.ins().sload8(target, flags, address, 0),
+            (16, true) => self.builder.ins().uload16(target, flags, address, 0),
+            (16, false) => self.builder.ins().sload16(target, flags, address, 0),
+            (32, true) => self.builder.ins().uload32(flags, address, 0),
+            (32, false) => self.builder.ins().sload32(flags, address, 0),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn is_zero_constant(&self, expression: ExprId) -> bool {
+        let node = self.program.expr(expression);
+        match &node.kind {
+            hir::ExprKind::Int(0) => true,
+            hir::ExprKind::Float(value) => *value == 0.0,
+            hir::ExprKind::Cast(inner) => self.is_zero_constant(*inner),
+            _ => false,
         }
     }
 }

@@ -8,6 +8,7 @@ use crate::compiler_env::{self, CompilerEnvironment};
 use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
 use crate::ir;
 use crate::lower;
+use crate::opt;
 use crate::platform::{self, Platform};
 
 const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
@@ -266,7 +267,17 @@ fn analyze(
     if trace {
         eprintln!("rcc-trace: lower");
     }
-    let program = lower::lower(&frontend, platform)?;
+    let mut program = lower::lower(&frontend, platform)?;
+    if cli.backend_options.opt_level != "none" {
+        let inlined = opt::optimize(&mut program)?;
+        if trace {
+            eprintln!(
+                "rcc-trace: inlined {inlined} calls; {} expressions, {} statements",
+                program.exprs.len(),
+                program.stmts.len()
+            );
+        }
+    }
     if trace {
         eprintln!(
             "rcc-trace: lowered {} expressions, {} statements",

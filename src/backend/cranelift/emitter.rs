@@ -17,6 +17,24 @@ pub(super) struct TableDispatch {
     pub(super) block: Block,
     pub(super) index: Variable,
     pub(super) targets: Vec<Block>,
+    /// A pure index expression that may be evaluated in the shared dispatcher
+    /// instead of at every computed goto.
+    pub(super) deferred_index: Option<ExprId>,
+}
+
+pub(super) struct LexicalScope {
+    pub(super) id: StmtId,
+    pub(super) locals: Vec<LocalId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScopedLocal {
+    pub(super) local: LocalId,
+    /// Lexical scope depth at which this local was declared.
+    pub(super) depth: usize,
+    /// Whether the declaring scope encloses a real label, which a computed
+    /// goto could target.
+    pub(super) protected: bool,
 }
 
 pub(super) struct Emitter<'a, 'b> {
@@ -29,6 +47,7 @@ pub(super) struct Emitter<'a, 'b> {
     pub(super) mem_flags: MemFlagsData,
     pub(super) slots: HashMap<LocalId, StackSlot>,
     pub(super) variables: HashMap<LocalId, Variable>,
+    pub(super) local_bounds: HashMap<LocalId, u128>,
     pub(super) computed_goto: Option<ComputedGotoDispatch>,
     pub(super) table_dispatches: HashMap<GlobalId, TableDispatch>,
     pub(super) generic_computed_goto_used: bool,
@@ -36,7 +55,13 @@ pub(super) struct Emitter<'a, 'b> {
     pub(super) terminated: bool,
     pub(super) break_targets: Vec<Block>,
     pub(super) continue_targets: Vec<Block>,
+    pub(super) break_scope_depths: Vec<usize>,
+    pub(super) continue_scope_depths: Vec<usize>,
     pub(super) labels: HashMap<String, Block>,
+    pub(super) label_depths: HashMap<String, usize>,
+    pub(super) label_scopes: HashSet<StmtId>,
+    pub(super) lexical_scopes: Vec<LexicalScope>,
+    pub(super) scoped_locals: Vec<ScopedLocal>,
     pub(super) label_targets: Vec<Block>,
     pub(super) label_base: u64,
     pub(super) abi: &'static dyn Abi,
@@ -177,6 +202,82 @@ impl Emitter<'_, '_> {
         }
         self.builder.def_var(variable, value);
         Ok(())
+    }
+
+    pub(super) fn push_scope(&mut self, id: StmtId) {
+        self.lexical_scopes.push(LexicalScope {
+            id,
+            locals: Vec::new(),
+        });
+    }
+
+    pub(super) fn register_scoped_local(&mut self, local: LocalId) {
+        let depth = self.lexical_scopes.len();
+        if let Some(scope) = self.lexical_scopes.last_mut() {
+            scope.locals.push(local);
+            let protected = self.label_scopes.contains(&scope.id);
+            self.scoped_locals.push(ScopedLocal {
+                local,
+                depth,
+                protected,
+            });
+        }
+    }
+
+    fn kill_scoped_locals(&mut self, locals: &[LocalId]) -> Result<(), String> {
+        if self.terminated {
+            return Ok(());
+        }
+        for &local in locals {
+            let Some(variable) = self.variables.get(&local).copied() else {
+                continue;
+            };
+            let ty = self.program.locals[local].ty;
+            let ir_ty = self.ir_type(ty)?;
+            let zero = self.zero_value(ir_ty);
+            self.define_variable(variable, ty, zero)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_scope(&mut self) -> Result<(), String> {
+        let Some(scope) = self.lexical_scopes.pop() else {
+            return Ok(());
+        };
+        self.kill_scoped_locals(&scope.locals)
+    }
+
+    pub(super) fn kill_scopes_after(&mut self, depth: usize) -> Result<(), String> {
+        let locals = self
+            .lexical_scopes
+            .iter()
+            .skip(depth)
+            .flat_map(|scope| scope.locals.iter().copied())
+            .collect::<Vec<_>>();
+        self.kill_scoped_locals(&locals)
+    }
+
+    pub(super) fn kill_scopes_without_labels(&mut self) -> Result<(), String> {
+        let locals = self
+            .scoped_locals
+            .iter()
+            .filter(|scoped| !scoped.protected)
+            .map(|scoped| scoped.local)
+            .collect::<Vec<_>>();
+        self.kill_scoped_locals(&locals)
+    }
+
+    /// Kill every local declared in a scope deeper than `depth`. Such locals
+    /// cannot be live at a label outside those scopes, even when this goto is
+    /// a backward jump over code that declared them.
+    pub(super) fn kill_locals_deeper_than(&mut self, depth: usize) -> Result<(), String> {
+        let locals = self
+            .scoped_locals
+            .iter()
+            .filter(|scoped| scoped.depth > depth)
+            .map(|scoped| scoped.local)
+            .collect::<Vec<_>>();
+        self.kill_scoped_locals(&locals)
     }
 
     pub(super) fn storage_of(&mut self, expression: ExprId) -> Result<LocalLocation, String> {
