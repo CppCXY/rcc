@@ -65,8 +65,8 @@ impl Lowerer<'_> {
             let token = &tokens[0];
             match token.kind() {
                 CppKind::Token(Tok::IntegerLiteral) => {
-                    let (value, kind) =
-                        parse_int_literal(token.text()).map_err(|e| self.error(node, e))?;
+                    let (value, kind) = parse_int_literal(token.text(), &self.program.types)
+                        .map_err(|e| self.error(node, e))?;
                     let ty = self.program.types.intern(kind);
                     return Ok(self.add_expr(ExprKind::Int(value), ty, at));
                 }
@@ -96,8 +96,8 @@ impl Lowerer<'_> {
                         .iter()
                         .any(|suffix| lower.ends_with(suffix))
                     {
-                        let (value, kind) =
-                            parse_int_literal(token.text()).map_err(|e| self.error(node, e))?;
+                        let (value, kind) = parse_int_literal(token.text(), &self.program.types)
+                            .map_err(|e| self.error(node, e))?;
                         let ty = self.program.types.intern(kind);
                         return Ok(self.add_expr(ExprKind::Int(value), ty, at));
                     }
@@ -151,7 +151,6 @@ impl Lowerer<'_> {
                 name: name.to_string(),
                 ty,
                 parameters: Vec::new(),
-                variadic_list: None,
                 label_ids: std::collections::HashMap::new(),
                 label_base: 0,
                 body: None,
@@ -169,7 +168,6 @@ impl Lowerer<'_> {
                 name: alias.to_string(),
                 ty,
                 parameters: Vec::new(),
-                variadic_list: None,
                 label_ids: std::collections::HashMap::new(),
                 label_base: 0,
                 body: None,
@@ -497,7 +495,7 @@ impl Lowerer<'_> {
                     && self.program.types.is_pointer(left_ty)
                     && self.program.types.is_pointer(right_ty)
                 {
-                    let ty = self.program.types.long_long();
+                    let ty = self.program.types.ptrdiff_type();
                     (
                         ExprKind::Binary {
                             op: BinaryOp::Subtract,
@@ -896,7 +894,7 @@ impl Lowerer<'_> {
                 .ok_or_else(|| self.error(node, "sizeof applied to an incomplete type"))?
                 as i128
         };
-        let result_ty = self.program.types.ulong_long();
+        let result_ty = self.program.types.size_type();
         Ok(self.add_expr(ExprKind::Int(value), result_ty, offset(node)))
     }
 
@@ -999,7 +997,9 @@ impl Lowerer<'_> {
                     value
                 };
                 let value_ty = self.ty_of(value);
-                if self.program.types.is_aggregate(value_ty) || self.program.types.is_void(value_ty)
+                if self.program.types.is_void(value_ty)
+                    || self.program.types.is_aggregate(value_ty)
+                        && !self.program.types.is_record(value_ty)
                 {
                     return Err(self.error(argument, "unsupported variadic argument type"));
                 }
@@ -1021,6 +1021,9 @@ impl Lowerer<'_> {
         arguments: &[CppSyntaxNode],
         node: &CppSyntaxNode,
     ) -> Result<ExprId, String> {
+        if !self.current_function_is_variadic() {
+            return Err(self.error(node, "__va_start outside a variadic function"));
+        }
         let Some(first) = arguments.first() else {
             return Err(self.error(node, "__va_start expects an argument"));
         };
@@ -1030,27 +1033,227 @@ impl Lowerer<'_> {
         let TypeKind::Pointer(list_ty) = self.program.types.kind(list_pointer_ty).clone() else {
             return Err(self.error(first, "__va_start expects the address of a va_list"));
         };
-        let hidden = self
-            .current
-            .as_ref()
-            .and_then(|state| self.program.functions[state.function].variadic_list)
-            .ok_or_else(|| self.error(node, "__va_start outside a variadic function"))?;
-        let hidden_ty = self.program.locals[hidden].ty;
-        if list_ty != hidden_ty {
-            return Err(self.error(node, "__va_start va_list type does not match its caller"));
+        if !self.program.types.is_pointer(list_ty) {
+            return Err(self.error(node, "__va_start expects a va_list pointer object"));
         }
-        let target = self.add_expr(ExprKind::Deref(list_pointer), list_ty, offset(first));
-        let value = self.add_expr(ExprKind::Local(hidden), hidden_ty, offset(node));
         Ok(self.add_expr(
-            ExprKind::Assign {
-                op: None,
-                op_ty: list_ty,
-                target,
-                value,
-            },
-            list_ty,
+            ExprKind::VaStart { list: list_pointer },
+            self.void_ty(),
             offset(node),
         ))
+    }
+
+    fn current_function_is_variadic(&self) -> bool {
+        self.current.as_ref().is_some_and(|state| {
+            self.program
+                .functions
+                .get(state.function)
+                .and_then(|function| match self.program.types.kind(function.ty) {
+                    TypeKind::Function(function) => Some(function.variadic),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    fn va_list_lvalue_address(
+        &mut self,
+        value: ExprId,
+        at: usize,
+        builtin: &str,
+    ) -> Result<ExprId, String> {
+        if !self.is_lvalue(value) {
+            return Err(self
+                .frontend
+                .error(at, format!("{builtin} expects a va_list lvalue")));
+        }
+        let ty = self.ty_of(value);
+        if !self.program.types.is_pointer(ty) {
+            return Err(self
+                .frontend
+                .error(at, format!("{builtin} expects a va_list pointer object")));
+        }
+        let pointer_ty = self.program.types.pointer_to(ty);
+        Ok(self.add_expr(ExprKind::AddressOf(value), pointer_ty, at))
+    }
+
+    fn va_list_address(
+        &mut self,
+        argument: &CppSyntaxNode,
+        builtin: &str,
+    ) -> Result<ExprId, String> {
+        let value = self.expression(argument)?;
+        self.va_list_lvalue_address(value, offset(argument), builtin)
+    }
+
+    fn va_start_builtin(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        if !self.current_function_is_variadic() {
+            return Err(self.error(node, "__builtin_va_start outside a variadic function"));
+        }
+        let Some(first) = arguments.first() else {
+            return Err(self.error(node, "__builtin_va_start expects a va_list argument"));
+        };
+        let list = self.va_list_address(first, "__builtin_va_start")?;
+        Ok(self.add_expr(ExprKind::VaStart { list }, self.void_ty(), offset(node)))
+    }
+
+    fn va_end_builtin(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        if arguments.len() != 1 {
+            return Err(self.error(node, "__builtin_va_end expects one va_list argument"));
+        }
+        let list = self.va_list_address(&arguments[0], "__builtin_va_end")?;
+        Ok(self.add_expr(ExprKind::VaEnd { list }, self.void_ty(), offset(node)))
+    }
+
+    fn va_copy_builtin(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        if arguments.len() != 2 {
+            return Err(self.error(node, "__builtin_va_copy expects two va_list arguments"));
+        }
+        let destination = self.va_list_address(&arguments[0], "__builtin_va_copy")?;
+        let source = self.va_list_address(&arguments[1], "__builtin_va_copy")?;
+        Ok(self.add_expr(
+            ExprKind::VaCopy {
+                destination,
+                source,
+            },
+            self.void_ty(),
+            offset(node),
+        ))
+    }
+
+    fn va_arg_builtin(
+        &mut self,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let (first, type_tokens) =
+            if arguments.len() == 1 && is_kind(&arguments[0], K::ArgumentList) {
+                let mut tokens: Vec<_> = all_tokens(&arguments[0])
+                    .filter(|token| !is_trivia(token))
+                    .collect();
+                if tokens
+                    .first()
+                    .is_some_and(|token| token.kind() == CppKind::Token(Tok::LeftParen))
+                {
+                    tokens.remove(0);
+                }
+                if tokens
+                    .last()
+                    .is_some_and(|token| token.kind() == CppKind::Token(Tok::RightParen))
+                {
+                    tokens.pop();
+                }
+                let mut depth = 0usize;
+                let comma = tokens
+                    .iter()
+                    .position(|token| match token.kind() {
+                        CppKind::Token(Tok::LeftParen | Tok::LeftBracket | Tok::LeftBrace) => {
+                            depth += 1;
+                            false
+                        }
+                        CppKind::Token(Tok::RightParen | Tok::RightBracket | Tok::RightBrace) => {
+                            depth = depth.saturating_sub(1);
+                            false
+                        }
+                        CppKind::Token(Tok::Comma) if depth == 0 => true,
+                        _ => false,
+                    })
+                    .ok_or_else(|| self.error(node, "__builtin_va_arg needs a type argument"))?;
+                let type_tokens = tokens.split_off(comma + 1);
+                tokens.pop();
+                (tokens, type_tokens)
+            } else if arguments.len() == 2 {
+                let first_tokens: Vec<_> = all_tokens(&arguments[0])
+                    .filter(|token| !is_trivia(token))
+                    .collect();
+                let type_tokens: Vec<_> = all_tokens(&arguments[1])
+                    .filter(|token| !is_trivia(token))
+                    .collect();
+                (first_tokens, type_tokens)
+            } else {
+                return Err(self.error(node, "__builtin_va_arg expects a va_list and a type"));
+            };
+
+        if first.len() != 1 || first[0].kind() != CppKind::Token(Tok::Identifier) {
+            return Err(self.error(
+                node,
+                "complex va_list expressions in __builtin_va_arg are not supported yet",
+            ));
+        }
+        let list_value = self.resolve_identifier(first[0].text(), node)?;
+        let list = self.va_list_lvalue_address(list_value, offset(node), "__builtin_va_arg")?;
+        let ty = self.va_arg_type(&type_tokens, node)?;
+        if !self.program.types.is_complete(ty)
+            || self.program.types.is_array(ty)
+            || self.program.types.is_function(ty)
+        {
+            return Err(self.error(node, "__builtin_va_arg requires a complete object type"));
+        }
+        Ok(self.add_expr(ExprKind::VaArg { list }, ty, offset(node)))
+    }
+
+    fn va_arg_type(
+        &mut self,
+        tokens: &[cpp_parser::CppSyntaxToken],
+        node: &CppSyntaxNode,
+    ) -> Result<TypeId, String> {
+        let is_qualifier = |word: &str| {
+            matches!(
+                word,
+                "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
+            )
+        };
+        let mut end = tokens.len();
+        let mut pointers = 0usize;
+        loop {
+            while end > 0 && is_qualifier(tokens[end - 1].text()) {
+                end -= 1;
+            }
+            if end > 0 && tokens[end - 1].kind() == CppKind::Token(Tok::Star) {
+                pointers += 1;
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let base_tokens = &tokens[..end];
+        if base_tokens.is_empty() {
+            return Err(self.error(node, "__builtin_va_arg has no type argument"));
+        }
+        if base_tokens.iter().any(|token| {
+            matches!(
+                token.kind(),
+                CppKind::Token(
+                    Tok::Star
+                        | Tok::LeftParen
+                        | Tok::RightParen
+                        | Tok::LeftBracket
+                        | Tok::RightBracket
+                )
+            )
+        }) {
+            return Err(self.error(
+                node,
+                "complex type declarators in __builtin_va_arg are not supported yet",
+            ));
+        }
+        let mut ty = self.type_from_tokens(base_tokens, node, "__builtin_va_arg")?;
+        for _ in 0..pointers {
+            ty = self.program.types.pointer_to(ty);
+        }
+        Ok(ty)
     }
 
     fn builtin_call(
@@ -1061,6 +1264,10 @@ impl Lowerer<'_> {
     ) -> Result<ExprId, String> {
         let at = offset(node);
         match name {
+            "__builtin_va_start" => return self.va_start_builtin(arguments, node),
+            "__builtin_va_arg" => return self.va_arg_builtin(arguments, node),
+            "__builtin_va_end" => return self.va_end_builtin(arguments, node),
+            "__builtin_va_copy" => return self.va_copy_builtin(arguments, node),
             "__builtin_nanf" | "__builtin_inff" | "__builtin_huge_valf" => {
                 let value = if name == "__builtin_nanf" {
                     f64::NAN
@@ -1070,18 +1277,22 @@ impl Lowerer<'_> {
                 let ty = self.program.types.primitive(TypeKind::Float);
                 return Ok(self.add_expr(ExprKind::Float(value), ty, at));
             }
-            "__builtin_nan"
-            | "__builtin_nanl"
-            | "__builtin_inf"
-            | "__builtin_infl"
-            | "__builtin_huge_val"
-            | "__builtin_huge_vall" => {
+            "__builtin_nan" | "__builtin_inf" | "__builtin_huge_val" => {
                 let value = if name.contains("nan") {
                     f64::NAN
                 } else {
                     f64::INFINITY
                 };
                 let ty = self.program.types.double();
+                return Ok(self.add_expr(ExprKind::Float(value), ty, at));
+            }
+            "__builtin_nanl" | "__builtin_infl" | "__builtin_huge_vall" => {
+                let value = if name.contains("nan") {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                let ty = self.program.types.long_double();
                 return Ok(self.add_expr(ExprKind::Float(value), ty, at));
             }
             "__builtin_expect" => {
@@ -1154,9 +1365,9 @@ impl Lowerer<'_> {
         node: &CppSyntaxNode,
     ) -> Result<ExprId, String> {
         let (type_tokens, member_tokens) = self.offsetof_arguments(arguments, node)?;
-        let ty = self.offsetof_type(&type_tokens, node)?;
+        let ty = self.type_from_tokens(&type_tokens, node, "__builtin_offsetof")?;
         let member_offset = self.offsetof_member(ty, &member_tokens, node)?;
-        let size_t = self.program.types.ulong_long();
+        let size_t = self.program.types.size_type();
         Ok(self.add_expr(
             ExprKind::Int(i128::try_from(member_offset).map_err(|_| {
                 self.error(node, "offsetof result does not fit in an integer constant")
@@ -1216,10 +1427,11 @@ impl Lowerer<'_> {
         ))
     }
 
-    fn offsetof_type(
+    fn type_from_tokens(
         &mut self,
         tokens: &[cpp_parser::CppSyntaxToken],
         node: &CppSyntaxNode,
+        builtin: &str,
     ) -> Result<TypeId, String> {
         let words: Vec<&str> = tokens
             .iter()
@@ -1232,11 +1444,11 @@ impl Lowerer<'_> {
             })
             .collect();
         if words.is_empty() {
-            return Err(self.error(node, "__builtin_offsetof has no type argument"));
+            return Err(self.error(node, format!("{builtin} has no type argument")));
         }
         if matches!(words[0], "struct" | "union") {
             if words.len() != 2 {
-                return Err(self.error(node, "invalid record type in __builtin_offsetof"));
+                return Err(self.error(node, format!("invalid record type in {builtin}")));
             }
             let record = self
                 .lookup_tag(words[1])
@@ -1250,7 +1462,7 @@ impl Lowerer<'_> {
         }
         let words: Vec<String> = words.into_iter().map(str::to_string).collect();
         builtin_type(&mut self.program.types, &words)
-            .ok_or_else(|| self.error(node, "unsupported type in __builtin_offsetof"))
+            .ok_or_else(|| self.error(node, format!("unsupported type in {builtin}")))
     }
 
     fn offsetof_member(
@@ -1309,7 +1521,7 @@ impl Lowerer<'_> {
                             "only a literal array index is supported in __builtin_offsetof",
                         ));
                     }
-                    let (value, _) = parse_int_literal(tokens[start].text())
+                    let (value, _) = parse_int_literal(tokens[start].text(), &self.program.types)
                         .map_err(|message| self.error(node, message))?;
                     let TypeKind::Array(element, length) = self.program.types.kind(ty).clone()
                     else {

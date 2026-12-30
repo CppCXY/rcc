@@ -1048,3 +1048,146 @@ int main(void) {
     assert_eq!(run.status.code(), Some(0));
     assert_eq!(run.stdout, b"jumped=17 frame=1\r\n");
 }
+
+#[test]
+fn lowers_gcc_variadic_builtins_and_aggregate_varargs() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("gcc-varargs.c");
+    let executable = dir.path().join("gcc-varargs.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stddef.h>
+#include <stdio.h>
+
+typedef __builtin_va_list va_list;
+typedef struct { unsigned long long a; } S8;
+typedef struct { unsigned long long a, b, c; } Big;
+
+static long sum_ints(int n, ...) {
+    va_list ap;
+    long sum = 0;
+    __builtin_va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        sum += __builtin_va_arg(ap, int);
+    __builtin_va_end(ap);
+    return sum;
+}
+
+static long copy_test(int n, ...) {
+    va_list ap, copy;
+    __builtin_va_start(ap, n);
+    __builtin_va_copy(copy, ap);
+    long a = __builtin_va_arg(ap, int);
+    long b = __builtin_va_arg(copy, int);
+    __builtin_va_end(ap);
+    __builtin_va_end(copy);
+    return a * 100 + b;
+}
+
+static double sum_doubles(int n, ...) {
+    va_list ap;
+    double sum = 0;
+    __builtin_va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        sum += __builtin_va_arg(ap, double);
+    __builtin_va_end(ap);
+    return sum;
+}
+
+static double sum_long_doubles(int n, ...) {
+    va_list ap;
+    double sum = 0;
+    __builtin_va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        sum += (double)__builtin_va_arg(ap, long double);
+    __builtin_va_end(ap);
+    return sum;
+}
+
+static unsigned long long sum_big(int n, ...) {
+    va_list ap;
+    Big value;
+    __builtin_va_start(ap, n);
+    value = __builtin_va_arg(ap, Big);
+    unsigned long long result = value.a + value.b + value.c;
+    __builtin_va_end(ap);
+    return result;
+}
+
+static unsigned long long small(int n, ...) {
+    va_list ap;
+    S8 value;
+    __builtin_va_start(ap, n);
+    value = __builtin_va_arg(ap, S8);
+    __builtin_va_end(ap);
+    return value.a;
+}
+
+static unsigned long long pointer_and_size(int n, ...) {
+    va_list ap;
+    const char *text;
+    size_t size;
+    __builtin_va_start(ap, n);
+    text = __builtin_va_arg(ap, const char *);
+    size = __builtin_va_arg(ap, size_t);
+    __builtin_va_end(ap);
+    return (unsigned long long)text[0] + (unsigned long long)size;
+}
+
+int main(void) {
+    Big big = {10, 20, 30};
+    S8 s = {42};
+    long a = sum_ints(4, 1, 2, 3, 4);
+    long b = copy_test(2, 7, 8);
+    double c = sum_doubles(3, 1.5, 2.25, 3.0);
+    double g = sum_long_doubles(2, 1.5L, 2.25L);
+    unsigned long long d = sum_big(1, big);
+    unsigned long long e = small(1, s);
+    unsigned long long f = pointer_and_size(2, "A", (size_t)55);
+    printf("%ld %ld %.2f %llu %llu %llu %.2f\n", a, b, c, d, e, f, g);
+    return !(a == 10 && b == 707 && c == 6.75 && d == 60 && e == 42 && f == 120
+             && g == 3.75);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"10 707 6.75 60 42 120 3.75\r\n");
+}
+
+#[test]
+fn lowers_long_double_and_target_sized_integer_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("data-model.c");
+    let executable = dir.path().join("data-model.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stddef.h>
+#include <stdio.h>
+
+static long double twice(long double value) {
+    return value + value;
+}
+
+int main(void) {
+    long double value = 1.5L;
+    double result = (double)twice(value);
+    printf("%d %d %d %d %.2f\n",
+        (int)sizeof(long), (int)sizeof(long double),
+        (int)sizeof(size_t), (int)sizeof(ptrdiff_t), result);
+    return !(sizeof(long) == 4 && sizeof(long double) == 8
+             && sizeof(size_t) == 8 && sizeof(ptrdiff_t) == 8
+             && result == 3.0);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"4 8 8 8 3.00\r\n");
+}

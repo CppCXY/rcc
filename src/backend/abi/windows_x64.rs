@@ -8,10 +8,11 @@ use cranelift_module::Module;
 use cranelift_object::ObjectModule;
 
 use super::{
-    Abi, CallArgumentKind, CallArgumentPlan, CallPlan, HiddenArgument, SignaturePlan, ValuePart,
-    ValuePlan, VariadicProloguePlan, VariadicSpill, integer_type_of_size,
+    Abi, CallArgumentKind, CallArgumentPlan, CallPlan, HiddenArgument, SignaturePlan, VaArgPlan,
+    ValuePart, ValuePlan, VariadicProloguePlan, VariadicSpill, integer_type_of_size,
 };
 use crate::ir::types::{FunctionType, TypeId, TypeKind, TypeTable};
+use crate::platform::LongDoubleFormat;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowsX64Abi;
@@ -70,6 +71,12 @@ impl Abi for WindowsX64Abi {
             TypeKind::LongLong | TypeKind::ULongLong => ir_types::I64,
             TypeKind::Float => ir_types::F32,
             TypeKind::Double => ir_types::F64,
+            TypeKind::LongDouble => {
+                if types.long_double_format() != LongDoubleFormat::Double {
+                    return Err("x87 long double is not supported by the Windows x64 ABI".into());
+                }
+                ir_types::F64
+            }
             TypeKind::Pointer(_) => module.target_config().pointer_type(),
             _ => return Err(format!("unsupported scalar type {}", types.type_name(ty))),
         })
@@ -250,7 +257,7 @@ impl Abi for WindowsX64Abi {
         ty: TypeId,
     ) -> Result<Value, String> {
         match types.kind(ty) {
-            TypeKind::Double => {
+            TypeKind::Double | TypeKind::LongDouble => {
                 Ok(builder
                     .ins()
                     .bitcast(ir_types::I64, MemFlagsData::new(), value))
@@ -274,5 +281,49 @@ impl Abi for WindowsX64Abi {
             }
             _ => Err("unsupported variadic argument".into()),
         }
+    }
+
+    fn initialize_va_list(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        _types: &TypeTable,
+        variadic: &VariadicProloguePlan,
+        pointer_ty: ir::Type,
+        destination: Value,
+    ) -> Result<(), String> {
+        let frame = builder.ins().get_frame_pointer(pointer_ty);
+        let displacement = i64::try_from(variadic.va_list_displacement)
+            .map_err(|_| "variadic argument area is too large".to_string())?;
+        let displacement = builder.ins().iconst(pointer_ty, displacement);
+        let first_unnamed = builder.ins().iadd(frame, displacement);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), first_unnamed, destination, 0);
+        Ok(())
+    }
+
+    fn copy_va_list(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        _types: &TypeTable,
+        pointer_ty: ir::Type,
+        destination: Value,
+        source: Value,
+    ) -> Result<(), String> {
+        let value = builder
+            .ins()
+            .load(pointer_ty, MemFlagsData::new(), source, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), value, destination, 0);
+        Ok(())
+    }
+
+    fn va_arg_plan(&self, types: &TypeTable, ty: TypeId) -> Result<VaArgPlan, String> {
+        let value = self.value_plan(types, ty)?;
+        Ok(VaArgPlan::Slot {
+            slot_size: 8,
+            indirect: value.is_indirect(),
+        })
     }
 }

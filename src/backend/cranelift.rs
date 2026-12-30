@@ -19,7 +19,10 @@ use crate::ir::{
     LocalStorage, RelocTarget, StmtId, StmtKind, UnaryOp,
 };
 
-use super::abi::{self, Abi, CallArgumentKind, HiddenArgument, ValuePart, ValuePlan};
+use super::abi::{
+    self, Abi, CallArgumentKind, HiddenArgument, VaArgPlan, ValuePart, ValuePlan,
+    VariadicProloguePlan,
+};
 use super::unwind::{self, UnwindPolicy};
 use super::{Backend, Options};
 
@@ -48,7 +51,7 @@ fn object(
     if options.target.is_empty() {
         return Err("the platform layer did not select a backend target".into());
     }
-    let abi = abi::lookup(options.abi);
+    let abi = abi::lookup(options.abi)?;
     let mut flags = settings::builder();
     let unwind_info = options.unwind.enabled().to_string();
     flags
@@ -329,6 +332,7 @@ fn define_function(
             label_base: function.label_base,
             abi,
             result_plan: function_plan.result.clone(),
+            variadic: function_plan.variadic.clone(),
             result: function_type.result,
             return_pointer: None,
         };
@@ -386,17 +390,6 @@ fn define_function(
                     .ins()
                     .store(emitter.mem_flags, value, home, 0);
             }
-            let displacement = i64::try_from(variadic.va_list_displacement)
-                .map_err(|_| "variadic argument area is too large".to_string())?;
-            let displacement = emitter.builder.ins().iconst(ptr_type, displacement);
-            let first_unnamed = emitter.builder.ins().iadd(frame, displacement);
-            let hidden = function
-                .variadic_list
-                .ok_or_else(|| "variadic function has no argument-slot pointer".to_string())?;
-            let slot = emitter.slot_for(hidden)?;
-            let address = emitter.builder.ins().stack_addr(ptr_type, slot, 0);
-            let ty = program.locals[hidden].ty;
-            emitter.store_at(address, 0, ty, first_unnamed)?;
         }
 
         emitter.statement(body)?;
@@ -474,6 +467,7 @@ struct Emitter<'a, 'b> {
     label_base: u64,
     abi: &'static dyn Abi,
     result_plan: ValuePlan,
+    variadic: Option<VariadicProloguePlan>,
     result: TypeId,
     return_pointer: Option<Value>,
 }
@@ -948,7 +942,7 @@ impl Emitter<'_, '_> {
 
     fn truthy(&mut self, value: Value, ty: TypeId) -> Result<Value, String> {
         Ok(match self.program.types.kind(ty) {
-            TypeKind::Float | TypeKind::Double => {
+            TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
                 let zero = if matches!(self.program.types.kind(ty), TypeKind::Float) {
                     self.builder.ins().f32const(0.0)
                 } else {
@@ -1006,6 +1000,7 @@ impl Emitter<'_, '_> {
                     hir::ExprKind::Call { .. }
                         | hir::ExprKind::Conditional { .. }
                         | hir::ExprKind::Comma(_)
+                        | hir::ExprKind::VaArg { .. }
                 ) {
                     let _ = self.addr(expression)?;
                 }
@@ -1058,9 +1053,100 @@ impl Emitter<'_, '_> {
                 }
                 Ok(())
             }
+            hir::ExprKind::VaStart { list } => self.va_start(list),
+            hir::ExprKind::VaEnd { list } => {
+                let _ = self.eval_scalar(list)?;
+                Ok(())
+            }
+            hir::ExprKind::VaCopy {
+                destination,
+                source,
+            } => self.va_copy(destination, source),
             _ => {
                 let _ = self.eval(expression)?;
                 Ok(())
+            }
+        }
+    }
+
+    fn va_list_object_type(&self, list: ExprId) -> Result<TypeId, String> {
+        let address_ty = self.ty(list);
+        let object = self.program.types.pointee(address_ty).ok_or_else(|| {
+            self.frontend
+                .error(self.expr(list).offset, "va_list argument is not an address")
+        })?;
+        if !self.program.types.is_pointer(object) {
+            return Err(self.frontend.error(
+                self.expr(list).offset,
+                "va_list must have pointer representation",
+            ));
+        }
+        Ok(object)
+    }
+
+    fn va_start(&mut self, list: ExprId) -> Result<(), String> {
+        let _list_ty = self.va_list_object_type(list)?;
+        let address = self.eval_scalar(list)?;
+        let variadic = self.variadic.clone().ok_or_else(|| {
+            self.frontend.error(
+                self.expr(list).offset,
+                "va_start outside a variadic function",
+            )
+        })?;
+        let pointer_ty = self.ptr_ty();
+        self.abi.initialize_va_list(
+            &mut self.builder,
+            &self.program.types,
+            &variadic,
+            pointer_ty,
+            address,
+        )
+    }
+
+    fn va_copy(&mut self, destination: ExprId, source: ExprId) -> Result<(), String> {
+        let destination_ty = self.va_list_object_type(destination)?;
+        let source_ty = self.va_list_object_type(source)?;
+        if destination_ty != source_ty {
+            return Err(self.frontend.error(
+                self.expr(destination).offset,
+                "va_copy va_list type mismatch",
+            ));
+        }
+        let destination = self.eval_scalar(destination)?;
+        let source = self.eval_scalar(source)?;
+        let pointer_ty = self.ptr_ty();
+        self.abi.copy_va_list(
+            &mut self.builder,
+            &self.program.types,
+            pointer_ty,
+            destination,
+            source,
+        )
+    }
+
+    fn va_arg_address(&mut self, list: ExprId, result_ty: TypeId) -> Result<Value, String> {
+        let list_ty = self.va_list_object_type(list)?;
+        let plan = self.abi.va_arg_plan(&self.program.types, result_ty)?;
+        let list_address = self.eval_scalar(list)?;
+        let current = self.load_at(list_address, 0, list_ty)?;
+        match plan {
+            VaArgPlan::Slot {
+                slot_size,
+                indirect,
+            } => {
+                let slot_size = i64::try_from(slot_size)
+                    .map_err(|_| "va_arg slot size is too large".to_string())?;
+                let next = self.builder.ins().iadd_imm_s(current, slot_size);
+                self.store_at(list_address, 0, list_ty, next)?;
+                if indirect {
+                    let pointer_ty = self.ptr_ty();
+                    Ok(self
+                        .builder
+                        .ins()
+                        .load(pointer_ty, self.mem_flags, current, 0))
+                } else {
+                    Ok(current)
+                }
             }
         }
     }
@@ -1187,6 +1273,15 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Call { callee, arguments } => self
                 .emit_call(callee, &arguments)?
                 .ok_or_else(|| self.frontend.error(at, "void function used as a value"))?,
+            hir::ExprKind::VaArg { .. } => {
+                let address = self.addr(expression)?;
+                self.load_at(address, 0, ty)?
+            }
+            hir::ExprKind::VaStart { .. }
+            | hir::ExprKind::VaEnd { .. }
+            | hir::ExprKind::VaCopy { .. } => {
+                return Err(self.frontend.error(at, "va_list operation used as a value"));
+            }
         })
     }
 
@@ -1198,6 +1293,7 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Function(function) => self.function_addr(function),
             hir::ExprKind::String(bytes) => self.string_addr(&bytes),
             hir::ExprKind::Deref(inner) => self.eval_scalar(inner),
+            hir::ExprKind::VaArg { list } => self.va_arg_address(list, node.ty),
             hir::ExprKind::Decay(inner)
                 if matches!(
                     self.program.types.kind(self.ty(inner)),
@@ -1549,7 +1645,7 @@ impl Emitter<'_, '_> {
         let target_kind = self.program.types.kind(to).clone();
         match target_kind {
             TypeKind::Bool => return self.truthy(value, from),
-            TypeKind::Float | TypeKind::Double => {
+            TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => {
                 if self.program.types.is_float(from) {
                     let from_ir = self.ir_type(from)?;
                     let to_ir = self.ir_type(to)?;
@@ -2100,6 +2196,14 @@ impl Emitter<'_, '_> {
                 }
             }
             TypeKind::Double => {
+                let one = self.builder.ins().f64const(delta as f64);
+                if delta > 0 {
+                    self.builder.ins().fadd(old, one)
+                } else {
+                    self.builder.ins().fsub(old, one)
+                }
+            }
+            TypeKind::LongDouble => {
                 let one = self.builder.ins().f64const(delta as f64);
                 if delta > 0 {
                     self.builder.ins().fadd(old, one)

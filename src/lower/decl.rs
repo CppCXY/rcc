@@ -280,18 +280,6 @@ impl Lowerer<'_> {
         }
 
         self.scopes.push(Scope::default());
-        self.program.functions[id].variadic_list = function_type.variadic.then(|| {
-            let char_ty = self.program.types.primitive(TypeKind::Char);
-            let ty = self.program.types.pointer_to(char_ty);
-            let local = self.program.locals.len();
-            self.program.locals.push(Local {
-                name: "__rcc_va_list".to_string(),
-                ty,
-                storage: LocalStorage::Stack,
-                offset: offset(node),
-            });
-            local
-        });
         let mut locals = Vec::new();
         for (parameter, local_name) in function_type.parameters.iter().zip(parameter_names) {
             let local_name = local_name.expect("checked above");
@@ -409,7 +397,6 @@ impl Lowerer<'_> {
             name: name.to_string(),
             ty,
             parameters: Vec::new(),
-            variadic_list: None,
             label_ids: std::collections::HashMap::new(),
             label_base: 0,
             body: None,

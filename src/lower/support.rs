@@ -87,6 +87,7 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
             .count()
     };
     let has = |word: &str| count(word) > 0;
+    let long = count("long");
     if words.iter().any(|word| word == "__int128") {
         return None;
     }
@@ -101,6 +102,9 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
         }
         primitive(TypeKind::Bool)
     } else if has("double") || has("float") {
+        if has("double") && has("float") {
+            return None;
+        }
         let has_other = has("char")
             || has("short")
             || has("int")
@@ -111,8 +115,15 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
             return None;
         }
         if has("double") {
-            primitive(TypeKind::Double)
+            match long {
+                0 => primitive(TypeKind::Double),
+                1 => primitive(TypeKind::LongDouble),
+                _ => return None,
+            }
         } else {
+            if long > 0 {
+                return None;
+            }
             primitive(TypeKind::Float)
         }
     } else {
@@ -123,7 +134,6 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
         let signed = has("signed");
         let char = has("char");
         let short = has("short");
-        let long = count("long");
         let int = has("int");
         let int64 = count("__int64");
         let int32 = count("__int32");
@@ -150,8 +160,8 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
             match (int64 > 0, int32 > 0, int16 > 0, int8 > 0, unsigned) {
                 (true, _, _, _, false) => primitive(TypeKind::LongLong),
                 (true, _, _, _, true) => primitive(TypeKind::ULongLong),
-                (_, true, _, _, false) => primitive(TypeKind::Long),
-                (_, true, _, _, true) => primitive(TypeKind::ULong),
+                (_, true, _, _, false) => primitive(TypeKind::Int),
+                (_, true, _, _, true) => primitive(TypeKind::UInt),
                 (_, _, true, _, false) => primitive(TypeKind::Short),
                 (_, _, true, _, true) => primitive(TypeKind::UShort),
                 (_, _, _, true, false) => primitive(TypeKind::SChar),
@@ -190,7 +200,7 @@ pub(super) fn builtin_type(types: &mut TypeTable, words: &[String]) -> Option<Ty
     Some(types.intern(kind))
 }
 
-pub(super) fn parse_int_literal(text: &str) -> Result<(i128, TypeKind), String> {
+pub(super) fn parse_int_literal(text: &str, types: &TypeTable) -> Result<(i128, TypeKind), String> {
     let cleaned: String = text
         .chars()
         .filter(|character| *character != '\'')
@@ -251,43 +261,55 @@ pub(super) fn parse_int_literal(text: &str) -> Result<(i128, TypeKind), String> 
         || digits.starts_with("0b")
         || digits.starts_with("0B")
         || (digits.starts_with('0') && digits.len() > 1));
-    let kind = if long_count >= 2 {
-        if has_unsigned || (!decimal && value > i64::MAX as i128) {
-            TypeKind::ULongLong
+    let candidates: &[TypeKind] = if long_count >= 2 {
+        if has_unsigned {
+            &[TypeKind::ULongLong]
+        } else if decimal {
+            &[TypeKind::LongLong]
         } else {
-            TypeKind::LongLong
+            &[TypeKind::LongLong, TypeKind::ULongLong]
         }
     } else if long_count == 1 {
         if has_unsigned {
-            if value <= u32::MAX as i128 {
-                TypeKind::ULong
-            } else {
-                TypeKind::ULongLong
-            }
-        } else if value <= i32::MAX as i128 {
-            TypeKind::Long
-        } else if !decimal && value <= u32::MAX as i128 {
-            TypeKind::ULong
-        } else if value <= i64::MAX as i128 {
-            TypeKind::LongLong
+            &[TypeKind::ULong, TypeKind::ULongLong]
+        } else if decimal {
+            &[TypeKind::Long, TypeKind::LongLong]
         } else {
-            TypeKind::ULongLong
+            &[
+                TypeKind::Long,
+                TypeKind::ULong,
+                TypeKind::LongLong,
+                TypeKind::ULongLong,
+            ]
         }
     } else if has_unsigned {
-        if value <= u32::MAX as i128 {
-            TypeKind::UInt
-        } else {
-            TypeKind::ULongLong
-        }
-    } else if value <= i32::MAX as i128 {
-        TypeKind::Int
-    } else if !decimal && value <= u32::MAX as i128 {
-        TypeKind::UInt
-    } else if value <= i64::MAX as i128 {
-        TypeKind::LongLong
+        &[TypeKind::UInt, TypeKind::ULong, TypeKind::ULongLong]
+    } else if decimal {
+        &[TypeKind::Int, TypeKind::Long, TypeKind::LongLong]
     } else {
-        TypeKind::ULongLong
+        &[
+            TypeKind::Int,
+            TypeKind::UInt,
+            TypeKind::Long,
+            TypeKind::ULong,
+            TypeKind::LongLong,
+            TypeKind::ULongLong,
+        ]
     };
+    let kind = candidates
+        .iter()
+        .find(|kind| {
+            let ty = types.primitive((*kind).clone());
+            let width = types.integer_width(ty).unwrap_or(32);
+            let max = if types.is_unsigned(ty) {
+                (1i128 << width) - 1
+            } else {
+                (1i128 << (width - 1)) - 1
+            };
+            value <= max
+        })
+        .cloned()
+        .unwrap_or(TypeKind::ULongLong);
     Ok((value, kind))
 }
 
@@ -298,7 +320,7 @@ pub(super) fn parse_float_literal(text: &str) -> Result<(f64, TypeKind), String>
         .collect();
     let (body, kind) = match cleaned.chars().last() {
         Some('f' | 'F') => (&cleaned[..cleaned.len() - 1], TypeKind::Float),
-        Some('l' | 'L') => (&cleaned[..cleaned.len() - 1], TypeKind::Double),
+        Some('l' | 'L') => (&cleaned[..cleaned.len() - 1], TypeKind::LongDouble),
         _ => (cleaned.as_str(), TypeKind::Double),
     };
     let value = if body.starts_with("0x") || body.starts_with("0X") {
@@ -523,7 +545,7 @@ pub(super) fn cast_const(
 ) -> Result<ConstValue, String> {
     match types.kind(target) {
         TypeKind::Bool => Ok(ConstValue::Int(i128::from(const_truth(&value)?))),
-        TypeKind::Float | TypeKind::Double => match value {
+        TypeKind::Float | TypeKind::Double | TypeKind::LongDouble => match value {
             ConstValue::Int(value) => Ok(ConstValue::Float(value as f64)),
             ConstValue::Float(value) => Ok(ConstValue::Float(value)),
             ConstValue::Address(_) => {
@@ -576,6 +598,11 @@ fn width(types: &TypeTable, ty: TypeId) -> u32 {
 }
 
 pub(super) fn usual_arithmetic(types: &TypeTable, left: TypeId, right: TypeId) -> TypeId {
+    if matches!(types.kind(left), TypeKind::LongDouble)
+        || matches!(types.kind(right), TypeKind::LongDouble)
+    {
+        return types.long_double();
+    }
     if matches!(types.kind(left), TypeKind::Double) || matches!(types.kind(right), TypeKind::Double)
     {
         return types.double();
@@ -615,5 +642,34 @@ pub(super) fn usual_arithmetic(types: &TypeTable, left: TypeId, right: TypeId) -
             TypeKind::Long => types.primitive(TypeKind::ULong),
             _ => types.primitive(TypeKind::UInt),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::types::TypeTable;
+    use crate::platform::TargetSpec;
+
+    #[test]
+    fn integer_literal_types_follow_long_width() {
+        let windows = TypeTable::new(TargetSpec::WINDOWS_X64_MSVC.data_model());
+        let linux = TypeTable::new(TargetSpec::LINUX_X64_GNU.data_model());
+        assert_eq!(
+            parse_int_literal("2147483648", &windows).unwrap().1,
+            TypeKind::LongLong
+        );
+        assert_eq!(
+            parse_int_literal("2147483648", &linux).unwrap().1,
+            TypeKind::Long
+        );
+        assert_eq!(
+            parse_int_literal("0xffffffffffffffff", &windows).unwrap().1,
+            TypeKind::ULongLong
+        );
+        assert_eq!(
+            parse_int_literal("0xffffffffffffffff", &linux).unwrap().1,
+            TypeKind::ULong
+        );
     }
 }

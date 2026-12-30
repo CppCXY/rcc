@@ -20,6 +20,10 @@ const BUILTINS: &[&str] = &[
     "__builtin_nanf",
     "__builtin_nanl",
     "__builtin_offsetof",
+    "__builtin_va_arg",
+    "__builtin_va_copy",
+    "__builtin_va_end",
+    "__builtin_va_start",
 ];
 
 /// Declaration attributes that are harmless to accept and ignore. Attributes

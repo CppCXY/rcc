@@ -2,7 +2,7 @@
 //!
 //! The source-level HIR deliberately keeps C types. Each backend ABI turns a
 //! value into physical parameter/return parts, and the generic emitter only
-//! materializes those plans. Stage 1 contains the Windows x64 implementation;
+//! materializes those plans. The current implementation is Windows x64;
 //! System V x64 and Apple AArch64 will add their own modules behind this API.
 
 use cranelift_codegen::ir::types;
@@ -109,6 +109,13 @@ pub struct CallPlan {
     pub hidden_arguments: Vec<HiddenArgument>,
 }
 
+#[derive(Clone, Debug)]
+pub enum VaArgPlan {
+    /// One fixed-size slot containing the value, or a pointer to a copied
+    /// aggregate when `indirect` is true.
+    Slot { slot_size: usize, indirect: bool },
+}
+
 pub trait Abi: Sync {
     fn default_call_conv(&self) -> CallConv;
 
@@ -149,11 +156,37 @@ pub trait Abi: Sync {
         value: Value,
         ty: TypeId,
     ) -> Result<Value, String>;
+
+    /// Initialize the pointer-represented va_list object at `destination`
+    /// from the variadic frame described by `variadic`.
+    fn initialize_va_list(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        types: &TypeTable,
+        variadic: &VariadicProloguePlan,
+        pointer_ty: ir::Type,
+        destination: Value,
+    ) -> Result<(), String>;
+
+    /// Copy the complete va_list state between two va_list objects.
+    fn copy_va_list(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        types: &TypeTable,
+        pointer_ty: ir::Type,
+        destination: Value,
+        source: Value,
+    ) -> Result<(), String>;
+
+    /// Describe how `va_arg(ap, ty)` reads and advances the va_list state.
+    fn va_arg_plan(&self, types: &TypeTable, ty: TypeId) -> Result<VaArgPlan, String>;
 }
 
-pub fn lookup(kind: AbiKind) -> &'static dyn Abi {
+pub fn lookup(kind: AbiKind) -> Result<&'static dyn Abi, String> {
     match kind {
-        AbiKind::WindowsX64 => &windows_x64::WINDOWS_X64,
+        AbiKind::WindowsX64 => Ok(&windows_x64::WINDOWS_X64),
+        AbiKind::SystemVX64 => Err("System V x64 ABI is not implemented yet".into()),
+        AbiKind::AppleAArch64 => Err("Apple AArch64 ABI is not implemented yet".into()),
     }
 }
 

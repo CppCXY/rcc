@@ -27,7 +27,7 @@ pub fn lower(frontend: &Frontend, platform: &dyn Platform) -> Result<ir::Program
         frontend,
         platform,
         program: ir::Program {
-            types: ir::types::TypeTable::new(),
+            types: ir::types::TypeTable::new(platform.target().data_model()),
             globals: Vec::new(),
             functions: Vec::new(),
             locals: Vec::new(),

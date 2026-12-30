@@ -9,6 +9,7 @@ use crate::ir::types::{TypeId, TypeKind};
 use crate::ir::{
     BinaryOp, ExprId, ExprKind, GlobalInit, GlobalReloc, InitOp, Initializer, UnaryOp,
 };
+use crate::platform::LongDoubleFormat;
 
 enum BraceDesignator {
     Field(String),
@@ -491,7 +492,15 @@ impl Lowerer<'_> {
                 };
                 bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             }
-            TypeKind::Double => {
+            TypeKind::Double | TypeKind::LongDouble => {
+                if matches!(self.program.types.kind(ty), TypeKind::LongDouble)
+                    && self.program.types.long_double_format() != LongDoubleFormat::Double
+                {
+                    return Err(self.frontend.error(
+                        at,
+                        "x87 long double static initializers are not implemented yet",
+                    ));
+                }
                 if offset + 8 > bytes.len() {
                     return Err(self
                         .frontend

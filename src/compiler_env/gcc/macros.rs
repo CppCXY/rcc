@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::platform::{Architecture, Endianness, OperatingSystem, TargetSpec};
+use crate::platform::{AbiKind, Architecture, Endianness, TargetSpec};
 
 /// The GCC version rcc presents to source code. Keep this in sync with the
 /// `__GNUC__` family below.
@@ -56,6 +56,14 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
             ("__SSE2__", "1"),
             ("__SSE_MATH__", "1"),
             ("__SSE2_MATH__", "1"),
+        ],
+        Architecture::AArch64 => &[
+            ("__aarch64__", "1"),
+            ("__ARM_ARCH", "8"),
+            ("__ARM_ARCH_ISA_A64", "1"),
+            ("__ARM_64BIT_STATE", "1"),
+            ("__ARM_PCS_AAPCS64", "1"),
+            ("__ARM_SIZEOF_WCHAR_T", "4"),
         ],
     };
     for (name, value) in architecture_macros {
@@ -271,17 +279,20 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
     }
 
     limits(&mut output, target, max_int_bytes);
-    if matches!(target.operating_system, OperatingSystem::Windows) {
-        // Windows x64 GCC's variadic ABI uses a char-pointer va_list. rcc does
-        // not implement variadic function definitions yet, but the type must
-        // exist for headers that spell GCC's builtin type directly.
-        for name in [
+    // rcc models compiler va_list state as a pointer-sized object. The ABI
+    // backend materializes the actual register-save/stack state behind it, so
+    // system headers can spell GCC's builtin type directly.
+    let va_list_names: &[&str] = match target.abi {
+        AbiKind::WindowsX64 => &[
             "__builtin_va_list",
             "__builtin_ms_va_list",
             "__builtin_sysv_va_list",
-        ] {
-            text(&mut output, name, "char *");
-        }
+        ],
+        AbiKind::SystemVX64 => &["__builtin_va_list", "__builtin_sysv_va_list"],
+        AbiKind::AppleAArch64 => &["__builtin_va_list"],
+    };
+    for name in va_list_names {
+        text(&mut output, name, "char *");
     }
     output
 }
@@ -441,4 +452,20 @@ fn text(output: &mut String, name: &str, value: &str) {
 
 fn number(output: &mut String, name: &str, value: u64) {
     let _ = writeln!(output, "#define {name} {value}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_macros_describe_va_list_and_aarch64() {
+        let linux = predefined_macros(&crate::platform::TargetSpec::LINUX_X64_GNU, "c17");
+        assert!(linux.contains("#define __builtin_va_list char *\n"));
+        assert!(!linux.contains("__builtin_ms_va_list"));
+        let macos = predefined_macros(&crate::platform::TargetSpec::MACOS_ARM64, "c17");
+        assert!(macos.contains("#define __builtin_va_list char *\n"));
+        assert!(macos.contains("#define __aarch64__ 1\n"));
+        assert!(macos.contains("#define __LP64__ 1\n"));
+    }
 }

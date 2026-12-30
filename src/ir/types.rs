@@ -3,11 +3,13 @@
 //! The compiler never stores a recursive `Box<Type>` in its persistent HIR. A type is
 //! a `TypeId` indexing `TypeTable::kinds`; composite types store child IDs. Types are
 //! hash-consed, so equal types have the same ID and comparisons in code generation are
-//! integer comparisons. Record layouts target x86-64 Windows (MSVC ABI).
+//! integer comparisons. Record layouts follow the target's [`DataModel`].
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+
+use crate::platform::{DataModel, LongDoubleFormat, TargetSpec};
 
 pub type RecordId = usize;
 
@@ -38,6 +40,7 @@ pub enum TypeKind {
     ULongLong,
     Float,
     Double,
+    LongDouble,
     Pointer(TypeId),
     Array(TypeId, Option<usize>),
     Function(FunctionType),
@@ -65,6 +68,7 @@ pub struct Record {
 
 #[derive(Clone, Debug)]
 pub struct TypeTable {
+    data_model: DataModel,
     kinds: Vec<TypeKind>,
     interned: HashMap<TypeKind, TypeId>,
     pub records: Vec<Record>,
@@ -72,13 +76,14 @@ pub struct TypeTable {
 
 impl Default for TypeTable {
     fn default() -> Self {
-        Self::new()
+        Self::new(TargetSpec::WINDOWS_X64_MSVC.data_model())
     }
 }
 
 impl TypeTable {
-    pub fn new() -> Self {
+    pub fn new(data_model: DataModel) -> Self {
         let mut table = TypeTable {
+            data_model,
             kinds: Vec::new(),
             interned: HashMap::new(),
             records: Vec::new(),
@@ -99,6 +104,7 @@ impl TypeTable {
             TypeKind::ULongLong,
             TypeKind::Float,
             TypeKind::Double,
+            TypeKind::LongDouble,
         ] {
             table.intern(kind);
         }
@@ -235,8 +241,43 @@ impl TypeTable {
         self.primitive(TypeKind::Double)
     }
 
+    pub fn long_double(&self) -> TypeId {
+        self.primitive(TypeKind::LongDouble)
+    }
+
+    pub fn long_double_format(&self) -> LongDoubleFormat {
+        self.data_model.long_double_format
+    }
+
+    pub fn data_model(&self) -> DataModel {
+        self.data_model
+    }
+
+    pub fn char_is_signed(&self) -> bool {
+        self.data_model.char_signed
+    }
+
     pub fn char(&self) -> TypeId {
         self.primitive(TypeKind::Char)
+    }
+
+    pub fn size_type(&self) -> TypeId {
+        let pointer = self.data_model.pointer_bytes;
+        if pointer == self.data_model.long_bytes {
+            self.primitive(TypeKind::ULong)
+        } else if pointer == self.data_model.int_bytes {
+            self.primitive(TypeKind::UInt)
+        } else {
+            self.primitive(TypeKind::ULongLong)
+        }
+    }
+
+    pub fn ptrdiff_type(&self) -> TypeId {
+        if self.data_model.pointer_bytes == self.data_model.long_bytes {
+            self.primitive(TypeKind::Long)
+        } else {
+            self.primitive(TypeKind::LongLong)
+        }
     }
 
     pub fn pointer(&self, id: TypeId) -> Option<TypeId> {
@@ -283,7 +324,10 @@ impl TypeTable {
     }
 
     pub fn is_float(&self, id: TypeId) -> bool {
-        matches!(self.kind(id), TypeKind::Float | TypeKind::Double)
+        matches!(
+            self.kind(id),
+            TypeKind::Float | TypeKind::Double | TypeKind::LongDouble
+        )
     }
 
     pub fn is_arithmetic(&self, id: TypeId) -> bool {
@@ -311,24 +355,30 @@ impl TypeTable {
     }
 
     pub fn is_unsigned(&self, id: TypeId) -> bool {
-        matches!(
-            self.kind(id),
+        match self.kind(id) {
             TypeKind::Bool
-                | TypeKind::UChar
-                | TypeKind::UShort
-                | TypeKind::UInt
-                | TypeKind::ULong
-                | TypeKind::ULongLong
-        )
+            | TypeKind::UChar
+            | TypeKind::UShort
+            | TypeKind::UInt
+            | TypeKind::ULong
+            | TypeKind::ULongLong => true,
+            TypeKind::Char => !self.data_model.char_signed,
+            _ => false,
+        }
     }
 
     pub fn integer_width(&self, id: TypeId) -> Option<u32> {
         Some(match self.kind(id) {
             TypeKind::Bool => 1,
-            TypeKind::Char | TypeKind::SChar | TypeKind::UChar => 8,
-            TypeKind::Short | TypeKind::UShort => 16,
-            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong => 32,
-            TypeKind::LongLong | TypeKind::ULongLong => 64,
+            TypeKind::Char | TypeKind::SChar | TypeKind::UChar => {
+                u32::from(self.data_model.char_bytes) * 8
+            }
+            TypeKind::Short | TypeKind::UShort => u32::from(self.data_model.short_bytes) * 8,
+            TypeKind::Int | TypeKind::UInt => u32::from(self.data_model.int_bytes) * 8,
+            TypeKind::Long | TypeKind::ULong => u32::from(self.data_model.long_bytes) * 8,
+            TypeKind::LongLong | TypeKind::ULongLong => {
+                u32::from(self.data_model.long_long_bytes) * 8
+            }
             _ => return None,
         })
     }
@@ -354,12 +404,20 @@ impl TypeTable {
     pub fn size_of(&self, id: TypeId) -> Option<usize> {
         Some(match self.kind(id) {
             TypeKind::Void => 1,
-            TypeKind::Bool | TypeKind::Char | TypeKind::SChar | TypeKind::UChar => 1,
-            TypeKind::Short | TypeKind::UShort => 2,
-            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => {
-                4
+            TypeKind::Bool => 1,
+            TypeKind::Char | TypeKind::SChar | TypeKind::UChar => {
+                usize::from(self.data_model.char_bytes)
             }
-            TypeKind::LongLong | TypeKind::ULongLong | TypeKind::Double | TypeKind::Pointer(_) => 8,
+            TypeKind::Short | TypeKind::UShort => usize::from(self.data_model.short_bytes),
+            TypeKind::Int | TypeKind::UInt => usize::from(self.data_model.int_bytes),
+            TypeKind::Long | TypeKind::ULong => usize::from(self.data_model.long_bytes),
+            TypeKind::LongLong | TypeKind::ULongLong => {
+                usize::from(self.data_model.long_long_bytes)
+            }
+            TypeKind::Float => usize::from(self.data_model.float_bytes),
+            TypeKind::Double => usize::from(self.data_model.double_bytes),
+            TypeKind::LongDouble => usize::from(self.data_model.long_double_bytes),
+            TypeKind::Pointer(_) => usize::from(self.data_model.pointer_bytes),
             TypeKind::Array(element, Some(length)) => {
                 self.size_of(*element)?.checked_mul(*length)?
             }
@@ -377,17 +435,20 @@ impl TypeTable {
 
     pub fn align_of(&self, id: TypeId) -> usize {
         match self.kind(id) {
-            TypeKind::Void
-            | TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::SChar
-            | TypeKind::UChar
-            | TypeKind::Function(_) => 1,
-            TypeKind::Short | TypeKind::UShort => 2,
-            TypeKind::Int | TypeKind::UInt | TypeKind::Long | TypeKind::ULong | TypeKind::Float => {
-                4
+            TypeKind::Void | TypeKind::Bool | TypeKind::Function(_) => 1,
+            TypeKind::Char | TypeKind::SChar | TypeKind::UChar => {
+                usize::from(self.data_model.char_align)
             }
-            TypeKind::LongLong | TypeKind::ULongLong | TypeKind::Double | TypeKind::Pointer(_) => 8,
+            TypeKind::Short | TypeKind::UShort => usize::from(self.data_model.short_align),
+            TypeKind::Int | TypeKind::UInt => usize::from(self.data_model.int_align),
+            TypeKind::Long | TypeKind::ULong => usize::from(self.data_model.long_align),
+            TypeKind::LongLong | TypeKind::ULongLong => {
+                usize::from(self.data_model.long_long_align)
+            }
+            TypeKind::Float => usize::from(self.data_model.float_align),
+            TypeKind::Double => usize::from(self.data_model.double_align),
+            TypeKind::LongDouble => usize::from(self.data_model.long_double_align),
+            TypeKind::Pointer(_) => usize::from(self.data_model.pointer_align),
             TypeKind::Array(element, _) => self.align_of(*element),
             TypeKind::Struct(_) | TypeKind::Union(_) => {
                 self.record(id).map_or(1, |record| record.align)
@@ -444,6 +505,7 @@ impl TypeTable {
             TypeKind::ULongLong => "unsigned long long".into(),
             TypeKind::Float => "float".into(),
             TypeKind::Double => "double".into(),
+            TypeKind::LongDouble => "long double".into(),
             TypeKind::Pointer(inner) => format!("{} *", self.type_name(*inner)),
             TypeKind::Array(inner, Some(length)) => format!("{}[{length}]", self.type_name(*inner)),
             TypeKind::Array(inner, None) => format!("{}[]", self.type_name(*inner)),
@@ -489,5 +551,100 @@ pub fn round_up(value: usize, align: usize) -> usize {
         value
     } else {
         (value + align - 1) / align * align
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar_layout(target: &TargetSpec) -> [(usize, usize); 3] {
+        let mut table = TypeTable::new(target.data_model());
+        let long = table.primitive(TypeKind::Long);
+        let long_double = table.long_double();
+        let pointer = table.pointer_to(table.int());
+        [
+            (table.size_of(long).unwrap(), table.align_of(long)),
+            (
+                table.size_of(long_double).unwrap(),
+                table.align_of(long_double),
+            ),
+            (table.size_of(pointer).unwrap(), table.align_of(pointer)),
+        ]
+    }
+
+    #[test]
+    fn scalar_layouts_follow_the_target_data_model() {
+        assert_eq!(
+            scalar_layout(&TargetSpec::WINDOWS_X64_MSVC),
+            [(4, 4), (8, 8), (8, 8)]
+        );
+        assert_eq!(
+            scalar_layout(&TargetSpec::LINUX_X64_GNU),
+            [(8, 8), (16, 16), (8, 8)]
+        );
+        assert_eq!(
+            scalar_layout(&TargetSpec::MACOS_ARM64),
+            [(8, 8), (8, 8), (8, 8)]
+        );
+    }
+
+    #[test]
+    fn record_offsets_follow_the_target_data_model() {
+        for (target, expected) in [
+            (TargetSpec::WINDOWS_X64_MSVC, (16, 8, [0usize, 4, 8])),
+            (TargetSpec::LINUX_X64_GNU, (32, 16, [0, 8, 16])),
+            (TargetSpec::MACOS_ARM64, (24, 8, [0, 8, 16])),
+        ] {
+            let mut table = TypeTable::new(target.data_model());
+            let char_ty = table.char();
+            let long = table.primitive(TypeKind::Long);
+            let long_double = table.long_double();
+            let record = table.add_record(None, false);
+            table.records[record].fields = [char_ty, long, long_double]
+                .into_iter()
+                .enumerate()
+                .map(|(index, ty)| Field {
+                    name: Some(format!("field{index}")),
+                    ty,
+                    offset: 0,
+                    bit_width: None,
+                })
+                .collect();
+            table.finish_record(record).unwrap();
+            let record = &table.records[record];
+            assert_eq!(record.size, expected.0, "{}", target.triple);
+            assert_eq!(record.align, expected.1, "{}", target.triple);
+            let offsets: [usize; 3] = record
+                .fields
+                .iter()
+                .map(|field| field.offset)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            assert_eq!(offsets, expected.2, "{}", target.triple);
+        }
+    }
+
+    #[test]
+    fn size_and_ptrdiff_types_follow_pointer_and_long_width() {
+        for (target, size, ptrdiff) in [
+            (
+                TargetSpec::WINDOWS_X64_MSVC,
+                TypeKind::ULongLong,
+                TypeKind::LongLong,
+            ),
+            (TargetSpec::LINUX_X64_GNU, TypeKind::ULong, TypeKind::Long),
+            (TargetSpec::MACOS_ARM64, TypeKind::ULong, TypeKind::Long),
+        ] {
+            let table = TypeTable::new(target.data_model());
+            assert_eq!(*table.kind(table.size_type()), size, "{}", target.triple);
+            assert_eq!(
+                *table.kind(table.ptrdiff_type()),
+                ptrdiff,
+                "{}",
+                target.triple
+            );
+        }
     }
 }

@@ -22,9 +22,12 @@ pub enum UnwindPolicy {
 }
 
 impl UnwindPolicy {
-    pub fn for_target(target: &TargetSpec) -> Self {
+    pub fn for_target(target: &TargetSpec) -> Result<Self, String> {
         match target.abi {
-            crate::platform::AbiKind::WindowsX64 => Self::WindowsX64,
+            crate::platform::AbiKind::WindowsX64 => Ok(Self::WindowsX64),
+            crate::platform::AbiKind::SystemVX64 | crate::platform::AbiKind::AppleAArch64 => Err(
+                format!("unwind policy for {} is not implemented yet", target.triple),
+            ),
         }
     }
 

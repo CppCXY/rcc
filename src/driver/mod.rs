@@ -149,7 +149,7 @@ fn run() -> Result<(), String> {
     let compiler = compiler_env::current();
     cli.backend_options.target = platform.target().triple.to_string();
     cli.backend_options.abi = platform.target().abi;
-    cli.backend_options.unwind = UnwindPolicy::for_target(platform.target());
+    cli.backend_options.unwind = UnwindPolicy::for_target(platform.target())?;
     let sources: Vec<_> = cli
         .inputs
         .iter()

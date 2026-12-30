@@ -78,9 +78,6 @@ pub struct Function {
     /// Always a `TypeKind::Function` in the arena.
     pub ty: TypeId,
     pub parameters: Vec<LocalId>,
-    /// Hidden local receiving the pointer to the first unnamed argument in the
-    /// Windows x64 variadic home area.
-    pub variadic_list: Option<LocalId>,
     /// Stable identifier for each user label. GNU label-address expressions
     /// use these globally unique identifiers as pointer-sized values, and
     /// computed gotos dispatch on them relative to `label_base`.
@@ -248,6 +245,23 @@ pub enum ExprKind {
         target: ExprId,
         delta: i32,
         prefix: bool,
+    },
+    /// Initialize a va_list object from the current variadic function frame.
+    /// `list` is the address of the va_list object.
+    VaStart {
+        list: ExprId,
+    },
+    /// Consume the next variadic argument. The expression type is the
+    /// requested argument type; `list` is the address of the va_list object.
+    VaArg {
+        list: ExprId,
+    },
+    VaEnd {
+        list: ExprId,
+    },
+    VaCopy {
+        destination: ExprId,
+        source: ExprId,
     },
 }
 
