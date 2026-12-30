@@ -13,30 +13,34 @@ GCC 风格命令行，并用自己实现的 `__has_*` 查询回答源码头文�
 
 ```
 src/
+  compiler_env/  编译器身份模拟（当前为 GCC 宏环境与 __has_* 查询）
+  platform/      Platform trait 与 Windows x64 实现
   frontend/      预处理与解析
-  gcc/           模拟的 GCC 预定义宏环境和 __has_* 查询
-  toolchain/     通过 cpp_toolchain 定位 MSVC 头文件、库目录和工具集目录
   lower/         语义检查、CST 直接降低并写入 arena HIR
   ir/            持久 HIR 与类型 arena
   backend/       Backend trait 与 Cranelift 实现
-  linker/        直接构造并调用发现的链接器
   driver/        GCC 风格命令行、编译编排
 ```
 
 - **frontend**：直接使用 `cpp_toolchain` 的底层预处理接口（宏、条件编译、
   `cook`），自行递归展开 `#include`、维护 include 栈和 `#pragma once`，并生成
   “预处理文本偏移 -> 源文件与源码位置”的映射。解析器是 `cpp_parser`，使用
-  GNU 方言。系统的 UCRT 头文件需要 `_NO_CRT_STDIO_INLINE` 和 `__pragma(...)`
-  兼容处理，这两者属于 Windows 头文件适配，不是从其他编译器探测来的宏。
-- **gcc**：只要编译期间遇到 `__GNUC__`、`__GNUC_MINOR__`、`__VERSION__`、
-  Windows x64 目标宏、C 标准版本宏、GCC 的整数类型/极限/宽度宏，都由这里自行
-  生成。`__has_builtin`/`__has_attribute` 等由 `GccFeatures` 回答；它只声称支持
-  rcc 自己实现的子集，避免让头文件走入尚未实现的编译器特性。
-  为消费 UCRT 头文件，宏环境保留 `_M_X64`/`_M_AMD64` 这类 Windows SDK 会检查的
-  目标平台拼写，但有意不定义 `_MSC_VER`：编译器身份仍是 GCC，而不是 MSVC。
-- **toolchain**：通过 `cpp_toolchain` 的 MSVC/Windows SDK 布局发现逻辑查找
-  系统头目录、x64 库目录和工具集目录。这条路径读取 `INCLUDE`/`LIB`、查询已安装的
-  Visual Studio 与 SDK，不执行任何 C 编译器。
+  GNU 方言。系统头文件需要的 `_NO_CRT_STDIO_INLINE` 和 `__pragma(...)` 由
+  Windows 平台层提供，不是从其他编译器探测来的宏。
+- **compiler_env**：`CompilerEnvironment` trait 抽象“编译器身份”。当前
+  `GccEnvironment` 生成 `__GNUC__`、`__GNUC_MINOR__`、`__VERSION__`、C 标准版本、
+  目标架构宏、GCC 的整数类型/极限/宽度宏，并通过 `GccFeatures` 回答
+  `__has_builtin`/`__has_attribute` 等查询。它只声称支持 rcc 自己实现的子集。
+  宏生成接收 `TargetSpec`，不再把 Windows 或某个数据模型写死在编译器身份里；
+  以后增加 Clang/MSVC 等模拟只需增加新的 `CompilerEnvironment` 实现。
+- **platform**：`Platform` trait 统一抽象平台差异：
+  `target`（目标三元组、架构、OS、ABI 尺寸与数据模型）、`target_macros`（OS/ABI
+  与系统头兼容宏）、`include_paths`、`link`、`disassemble`、默认目标文件扩展名和
+  默认可执行文件名。当前 `windows` 实现通过 `cpp_toolchain` 的 MSVC/Windows SDK
+  布局发现逻辑查找系统头、x64 库目录和工具集目录；它读取 `INCLUDE`/`LIB`、
+  查询已安装的 Visual Studio 与 SDK，不执行任何 C 编译器；链接器由平台层自己
+  发现并直接调用。平台层还提供 Windows SDK 需要的 `_WIN32`/`_M_X64` 等目标宏，
+  但编译器身份仍然由 `compiler_env` 决定。
 - **lower**：lowering 直接把类型驻留为 `TypeId`、把表达式和语句追加到
   `Program::exprs`/`Program::stmts`，子节点立即用 `ExprId`/`StmtId` 连接；不存在
   内部递归构造树，也没有后续展平步骤。CST 的提升过程仍是递归遍历，因此编译工作
@@ -47,19 +51,22 @@ src/
   - 语句在 `Program::stmts` 中，通过 `StmtId` 引用子语句与函数体。
   递归边不再使用 `Box` 指针，克隆、释放和遍历都是浅层的。
 - **backend**：`backend::Backend` trait 只依赖 arena HIR 与源位置映射，返回目标文件
-  字节。当前实现 `CraneliftBackend`（COFF、`.pdata`/`.xdata` unwind 信息）；
+  字节。当前实现 `CraneliftBackend`，目标三元组和 Windows unwind 开关由平台层
+  传入，不再在代码生成里写死 Windows；当前已实现的代码生成细节仍针对
+  Windows x64（COFF、`.pdata`/`.xdata` unwind、Windows x64 变参 ABI）。
   驱动层不依赖 Cranelift 的具体 API，后续可以替换或增加 LLVM、自研机器码等后端。
-- **linker**：rcc 自己发现链接器并构造命令行，默认使用工具集里的 MSVC
-  `link.exe`（`lld-link.exe` 接受相同参数形状），直接传入目标文件和库路径，不再
-  经过 `clang -fuse-ld=link` 之类的编译器驱动。`RCC_LINKER` 可以覆盖链接器。
-  `-S` 使用的 `dumpbin.exe` 同样从工具集目录中发现，不依赖 LLVM/Clang。
 - **driver**：解析 GCC 风格选项，支持多源文件、编译/预处理/仅语法检查、
   目标文件与已有 `.obj`/`.lib` 混合链接。
+
+当前实际实现的平台只有 Windows x64/MSVC ABI；新增平台需要实现 `Platform` trait
+并接入 `platform::current`，再补齐对应目标的后端/ABI 细节。平台相关的头文件、
+宏、链接器和反汇编工具都集中在 `platform/windows` 中，不再散落在 frontend 或
+driver 里。
 
 ## 环境和构建
 
 需要 Rust、Visual Studio 的 C/C++ 生成工具以及 Windows SDK（含 UCRT）。
-**不需要安装 Clang、LLVM 或 GCC**：编辑器工具只由 rcc 自己用来查看系统头文件
+**不需要安装 Clang、LLVM 或 GCC**：这些工具只由 rcc 自己用来定位系统头文件
 和库，编译和链接过程都没有外部 C 编译器参与。可以用 `RCC_LINKER` 指定
 `link.exe`/`lld-link.exe`，用 `RCC_DUMPBIN` 指定 `-S` 使用的 `dumpbin.exe`。
 

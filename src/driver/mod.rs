@@ -1,14 +1,14 @@
 //! GCC-style command-line driver.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use crate::backend::{self, Backend, Options as BackendOptions};
+use crate::compiler_env::{self, CompilerEnvironment};
 use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
 use crate::ir;
-use crate::linker;
 use crate::lower;
-use crate::toolchain::MsvcEnvironment;
+use crate::platform::{self, OperatingSystem, Platform};
 
 const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
 
@@ -70,6 +70,7 @@ struct Cli {
     suppress_warnings: bool,
     help: bool,
     version: bool,
+    requested_target: Option<String>,
 }
 
 impl Default for Cli {
@@ -88,6 +89,7 @@ impl Default for Cli {
             suppress_warnings: false,
             help: false,
             version: false,
+            requested_target: None,
         }
     }
 }
@@ -103,7 +105,7 @@ pub fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let cli = parse_arguments()?;
+    let mut cli = parse_arguments()?;
     if cli.help {
         println!("{USAGE}");
         return Ok(());
@@ -126,6 +128,19 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    let platform = platform::current()?;
+    if let Some(target) = &cli.requested_target
+        && !platform.supports_target(target)
+    {
+        return Err(format!(
+            "target {target} is unsupported; this platform targets {}",
+            platform.target().triple
+        ));
+    }
+    let compiler = compiler_env::current();
+    cli.backend_options.target = platform.target().triple.to_string();
+    cli.backend_options.windows_unwind =
+        platform.target().operating_system == OperatingSystem::Windows;
     let sources: Vec<_> = cli
         .inputs
         .iter()
@@ -138,7 +153,7 @@ fn run() -> Result<(), String> {
         .collect();
 
     if cli.preprocess_only {
-        return preprocess_only(&cli, &sources);
+        return preprocess_only(&cli, &sources, platform.as_ref(), compiler.as_ref());
     }
     if cli
         .inputs
@@ -155,12 +170,18 @@ fn run() -> Result<(), String> {
         return Err("cannot specify -o with multiple input files in this mode".into());
     }
     if sources.is_empty() && !cli.compile_only && !cli.assemble_only && !cli.syntax_only {
-        return link_only(&cli, &objects);
+        return link_only(&cli, &objects, platform.as_ref());
     }
 
     let backend: Box<dyn Backend> = Box::new(backend::CraneliftBackend);
     if std::env::var_os("RCC_TRACE").is_some() {
-        eprintln!("rcc-trace: backend {}", backend.name());
+        eprintln!(
+            "rcc-trace: backend {} target {} platform {} compiler {}",
+            backend.name(),
+            platform.target().triple,
+            platform.name(),
+            compiler.name()
+        );
     }
     let temporary = tempfile::Builder::new()
         .prefix("rcc-")
@@ -168,7 +189,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("cannot create temporary directory: {error}"))?;
     let mut compiled_objects = Vec::new();
     for (index, input) in sources.iter().enumerate() {
-        let (frontend, program) = analyze(&cli, &input.path)?;
+        let (frontend, program) = analyze(&cli, &input.path, platform.as_ref(), compiler.as_ref())?;
         let object = backend.emit_object(&frontend, &program, &cli.backend_options)?;
         if cli.syntax_only {
             continue;
@@ -176,7 +197,7 @@ fn run() -> Result<(), String> {
         if cli.compile_only {
             let output = match &cli.output {
                 Some(output) => output.clone(),
-                None => default_compile_output(&input.path, "obj"),
+                None => default_compile_output(&input.path, platform.object_extension()),
             };
             write_output(&output, &object)?;
             continue;
@@ -187,13 +208,18 @@ fn run() -> Result<(), String> {
                 None => default_compile_output(&input.path, "s"),
             };
             write_assembly(
+                platform.as_ref(),
                 &object,
                 &output,
-                &temporary.path().join(format!("unit-{index}.obj")),
+                &temporary
+                    .path()
+                    .join(format!("unit-{index}.{}", platform.object_extension())),
             )?;
             continue;
         }
-        let object_path = temporary.path().join(format!("unit-{index}.obj"));
+        let object_path = temporary
+            .path()
+            .join(format!("unit-{index}.{}", platform.object_extension()));
         std::fs::write(&object_path, &object)
             .map_err(|error| format!("cannot write temporary object: {error}"))?;
         compiled_objects.push(object_path);
@@ -204,22 +230,33 @@ fn run() -> Result<(), String> {
 
     let mut link_inputs = compiled_objects;
     link_inputs.extend(objects.iter().map(|input| input.path.clone()));
-    let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
-    linker::link(&link_inputs, &output, &cli.link_args)
+    let output = cli
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(platform.default_executable_name()));
+    platform.link(&link_inputs, &output, &cli.link_args)
 }
 
-fn link_only(cli: &Cli, objects: &[&Input]) -> Result<(), String> {
-    let output = cli.output.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
+fn link_only(cli: &Cli, objects: &[&Input], platform: &dyn Platform) -> Result<(), String> {
+    let output = cli
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(platform.default_executable_name()));
     let inputs: Vec<_> = objects.iter().map(|input| input.path.clone()).collect();
-    linker::link(&inputs, &output, &cli.link_args)
+    platform.link(&inputs, &output, &cli.link_args)
 }
 
-fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program), String> {
+fn analyze(
+    cli: &Cli,
+    input: &Path,
+    platform: &dyn Platform,
+    compiler: &dyn CompilerEnvironment,
+) -> Result<(frontend::Frontend, ir::Program), String> {
     let trace = std::env::var_os("RCC_TRACE").is_some();
     if trace {
         eprintln!("rcc-trace: parse");
     }
-    let frontend = frontend::parse_with_options(input, &cli.pp_options)?;
+    let frontend = frontend::parse_with_options(input, &cli.pp_options, platform, compiler)?;
     if !cli.suppress_warnings {
         for warning in &frontend.warnings {
             eprintln!("{warning}");
@@ -242,7 +279,12 @@ fn analyze(cli: &Cli, input: &Path) -> Result<(frontend::Frontend, ir::Program),
     Ok((frontend, program))
 }
 
-fn preprocess_only(cli: &Cli, sources: &[&Input]) -> Result<(), String> {
+fn preprocess_only(
+    cli: &Cli,
+    sources: &[&Input],
+    platform: &dyn Platform,
+    compiler: &dyn CompilerEnvironment,
+) -> Result<(), String> {
     if sources.is_empty() {
         return Err("no C source files to preprocess".into());
     }
@@ -251,7 +293,8 @@ fn preprocess_only(cli: &Cli, sources: &[&Input]) -> Result<(), String> {
     }
     let mut combined = String::new();
     for input in sources {
-        let frontend = frontend::parse_with_options(&input.path, &cli.pp_options)?;
+        let frontend =
+            frontend::parse_with_options(&input.path, &cli.pp_options, platform, compiler)?;
         if !cli.suppress_warnings {
             for warning in &frontend.warnings {
                 eprintln!("{warning}");
@@ -292,27 +335,20 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-fn write_assembly(object: &[u8], output: &Path, temporary_object: &Path) -> Result<(), String> {
+fn write_assembly(
+    platform: &dyn Platform,
+    object: &[u8],
+    output: &Path,
+    temporary_object: &Path,
+) -> Result<(), String> {
     std::fs::write(temporary_object, object)
         .map_err(|error| format!("cannot write temporary object: {error}"))?;
-    let environment = MsvcEnvironment::discover()?;
-    let dumpbin = environment.disassembler()?;
-    let result = Command::new(&dumpbin)
-        .arg("/NOLOGO")
-        .arg("/DISASM")
-        .arg(temporary_object)
-        .output()
-        .map_err(|error| format!("cannot run {} for -S: {error}", dumpbin.display()))?;
-    if !result.status.success() {
-        return Err(format!(
-            "-S failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
+    let listing = platform.disassemble(temporary_object)?;
     let mut text = format!(
-        "; rcc disassembly listing generated from the rcc-emitted object\n; target: x86_64-pc-windows-msvc\n"
+        "; rcc disassembly listing generated from the rcc-emitted object\n; target: {}\n",
+        platform.target().triple
     );
-    text.push_str(&String::from_utf8_lossy(&result.stdout));
+    text.push_str(&listing);
     write_output(output, text.as_bytes())
 }
 
@@ -374,7 +410,7 @@ fn parse_arguments() -> Result<Cli, String> {
                     };
                 }
                 "-m64" => {}
-                "-m32" => return Err("only x86-64 Windows targeting is supported".into()),
+                "-m32" => return Err("32-bit targets are not supported".into()),
                 "-pthread" => {}
                 "-static" | "-shared" => cli.link_args.push(text.clone()),
                 "-w" => cli.suppress_warnings = true,
@@ -466,11 +502,10 @@ fn parse_arguments() -> Result<Cli, String> {
                         continue;
                     }
                     if text.starts_with("--target=") {
-                        let target = &text["--target=".len()..];
-                        if target != "x86_64-pc-windows-msvc" && target != "x86_64-w64-windows-gnu"
-                        {
-                            return Err(format!("unsupported target: {target}"));
+                        if cli.requested_target.is_some() {
+                            return Err("target specified more than once".into());
                         }
+                        cli.requested_target = Some(text["--target=".len()..].to_string());
                         continue;
                     }
                     return Err(format!("unsupported option: {text}"));

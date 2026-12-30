@@ -47,11 +47,12 @@ const ATTRIBUTES: &[&str] = &[
     "warn_unused_result",
 ];
 
+#[derive(Default)]
 pub struct GccFeatures;
 
 /// Operators GCC exposes to `defined(...)` and `#ifdef` without being ordinary
 /// macros. rcc makes the same names visible from `EvalMacros::lookup`.
-pub fn is_query_operator(name: &str) -> bool {
+pub(super) fn is_query_operator(name: &str) -> bool {
     matches!(
         name,
         "__has_include"

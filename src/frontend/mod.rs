@@ -7,15 +7,14 @@ use cpp_parser::{
     features, lex,
 };
 use cpp_toolchain::{
-    Branch, Directive, DirectiveKind, FeatureProbe, Include, IncludeForm, Lookup, MacroTable,
-    MacroValues, Value,
+    Branch, Directive, DirectiveKind, Include, IncludeForm, Lookup, MacroTable, MacroValues, Value,
     cooked::{CookingState, cook_with_search_and_state_and_features, split_a_header_operand},
     expand::Origin,
     token::is_trivia,
 };
 
-use crate::gcc::{GccFeatures, is_query_operator, predefined_macros};
-use crate::toolchain::MsvcEnvironment;
+use crate::compiler_env::CompilerEnvironment;
+use crate::platform::Platform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CStandard {
@@ -152,19 +151,14 @@ impl Frontend {
     }
 }
 
-#[allow(dead_code)]
-pub fn parse(input: &Path) -> Result<Frontend, String> {
-    parse_with_options(input, &ParseOptions::default())
-}
-
-pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Frontend, String> {
-    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        return Err("only the x86-64 Windows MSVC ABI is supported at present".into());
-    }
-
+pub fn parse_with_options(
+    input: &Path,
+    options: &ParseOptions,
+    platform: &dyn Platform,
+    compiler: &dyn CompilerEnvironment,
+) -> Result<Frontend, String> {
     let input = std::path::absolute(input)
         .map_err(|error| format!("cannot resolve {}: {error}", input.display()))?;
-    let environment = MsvcEnvironment::discover()?;
     let mut search = Vec::new();
     let mut seen_search = HashSet::new();
     let mut add_search = |directory: &Path, is_system: bool| {
@@ -182,7 +176,7 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
     for directory in &options.system_include_dirs {
         add_search(directory, true);
     }
-    for directory in environment.include_paths() {
+    for directory in platform.include_paths() {
         add_search(directory, true);
     }
     let system_only_paths: Vec<PathBuf> = search
@@ -190,12 +184,9 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
         .filter(|directory| directory.is_system)
         .map(|directory| directory.path.clone())
         .collect();
-    let mut seed_source = predefined_macros(options.standard.spelling());
-    seed_source.push_str("#define _NO_CRT_STDIO_INLINE 1\n");
-    // The MSVC UCRT headers put `__pragma(...)` in some macros (notably the
-    // type-generic math classification helpers). rcc needs no warning pragma;
-    // consuming it leaves the expression that follows it intact.
-    seed_source.push_str("#define __pragma(...)\n");
+    let mut seed_source =
+        compiler.predefined_macros(platform.target(), options.standard.spelling());
+    seed_source.push_str(&platform.target_macros());
     for operation in &options.macro_ops {
         match operation {
             MacroOp::Define(definition) => {
@@ -227,7 +218,7 @@ pub fn parse_with_options(input: &Path, options: &ParseOptions) -> Result<Fronte
         search,
         system_paths: system_only_paths,
         state,
-        features: Box::new(GccFeatures),
+        compiler,
         files: Vec::new(),
         file_ids: HashMap::new(),
         sources: HashMap::new(),
@@ -350,14 +341,14 @@ struct ResolvedInclude {
 
 struct EvalMacros<'a> {
     table: &'a MacroTable,
-    features: &'a dyn FeatureProbe,
+    compiler: &'a dyn CompilerEnvironment,
     search: &'a [SearchDir],
     directory: &'a Path,
 }
 
 impl MacroValues for EvalMacros<'_> {
     fn lookup(&self, name: &str) -> Lookup<'_> {
-        if is_query_operator(name) {
+        if self.compiler.is_query_operator(name) {
             return Lookup::DefinedWithoutAValue;
         }
         self.table
@@ -381,7 +372,11 @@ impl MacroValues for EvalMacros<'_> {
                 .is_some();
                 Some(Value::Known(i128::from(found)))
             }
-            _ => self.features.answer(name, operand).map(Value::Known),
+            _ => self
+                .compiler
+                .feature_probe()
+                .answer(name, operand)
+                .map(Value::Known),
         }
     }
 }
@@ -392,11 +387,11 @@ struct IfFrame {
     active: bool,
 }
 
-struct Preprocessor {
+struct Preprocessor<'a> {
     search: Vec<SearchDir>,
     system_paths: Vec<PathBuf>,
     state: CookingState,
-    features: Box<dyn FeatureProbe>,
+    compiler: &'a dyn CompilerEnvironment,
     files: Vec<FileInfo>,
     file_ids: HashMap<String, u32>,
     sources: HashMap<PathBuf, String>,
@@ -408,7 +403,7 @@ struct Preprocessor {
     warnings: Vec<String>,
 }
 
-impl Preprocessor {
+impl Preprocessor<'_> {
     fn is_under_system_dir(&self, path: &Path) -> bool {
         let key = path_key(path);
         self.system_paths.iter().any(|directory| {
@@ -639,7 +634,7 @@ impl Preprocessor {
         let branch = Branch::new(kind, tokens, name, range);
         let evaluator = EvalMacros {
             table: &self.state.macros,
-            features: self.features.as_ref(),
+            compiler: self.compiler,
             search: &self.search,
             directory,
         };
@@ -693,7 +688,7 @@ impl Preprocessor {
         let definition = self.state.macros.get(spelling)?;
         let evaluator = EvalMacros {
             table: &self.state.macros,
-            features: self.features.as_ref(),
+            compiler: self.compiler,
             search: &self.search,
             directory,
         };
@@ -723,7 +718,7 @@ impl Preprocessor {
             None,
             directory,
             Some(path),
-            Some(self.features.as_ref()),
+            Some(self.compiler.feature_probe()),
         );
         if cooked.exhausted {
             return Err(format!(

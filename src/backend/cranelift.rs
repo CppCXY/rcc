@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use cranelift_codegen::ir::{
     self, AbiParam, Block, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
-    UserFuncName, Value, condcodes::{FloatCC, IntCC}, types,
+    UserFuncName, Value,
+    condcodes::{FloatCC, IntCC},
+    types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::isa::unwind::UnwindInfo;
@@ -14,12 +16,12 @@ use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
 use object::write::Relocation;
 use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 
+use crate::frontend::Frontend;
+use crate::ir::types::{FunctionType, TypeId, TypeKind};
 use crate::ir::{
     self as hir, BinaryOp, Expr, ExprId, FunctionId, GlobalId, InitOp, Initializer, LocalId,
     LocalStorage, RelocTarget, StmtId, StmtKind, UnaryOp,
 };
-use crate::frontend::Frontend;
-use crate::ir::types::{FunctionType, TypeId, TypeKind};
 
 use super::{Backend, Options};
 
@@ -45,21 +47,27 @@ fn object(
     program: &hir::Program,
     options: &Options,
 ) -> Result<Vec<u8>, String> {
+    if options.target.is_empty() {
+        return Err("the platform layer did not select a backend target".into());
+    }
     let mut flags = settings::builder();
+    let unwind_info = options.windows_unwind.to_string();
     flags
-        .set("unwind_info", "true")
+        .set("unwind_info", &unwind_info)
         .map_err(|error| format!("cannot enable unwind info: {error}"))?;
     flags
         .set("opt_level", &options.opt_level)
         .map_err(|error| format!("invalid optimization level: {error}"))?;
-    let isa = isa::lookup_by_name("x86_64-pc-windows-msvc")
+    let isa = isa::lookup_by_name(&options.target)
         .map_err(|error| format!("cannot select target: {error}"))?
         .finish(settings::Flags::new(flags))
         .map_err(|error| format!("cannot configure target: {error}"))?;
     let builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
         .map_err(|error| format!("cannot create object builder: {error}"))?;
     let mut module = ObjectModule::new(builder);
-    if module.target_config().default_call_conv != CallConv::WindowsFastcall {
+    if options.windows_unwind
+        && module.target_config().default_call_conv != CallConv::WindowsFastcall
+    {
         return Err("Cranelift selected a non-Windows calling convention".into());
     }
 
@@ -71,9 +79,10 @@ fn object(
                 format!("{} has a non-function type", function.name),
             ));
         };
-        let signature = function_signature(&module, &program.types, function_type).map_err(|message| {
-            frontend.error(function.offset, format!("{}: {message}", function.name))
-        })?;
+        let signature =
+            function_signature(&module, &program.types, function_type).map_err(|message| {
+                frontend.error(function.offset, format!("{}: {message}", function.name))
+            })?;
         let linkage = if function.body.is_some() {
             if function.is_static {
                 Linkage::Local
@@ -110,7 +119,10 @@ fn object(
         let id = module
             .declare_data(&global.name, linkage, true, false)
             .map_err(|error| {
-                frontend.error(global.offset, format!("cannot declare {}: {error}", global.name))
+                frontend.error(
+                    global.offset,
+                    format!("cannot declare {}: {error}", global.name),
+                )
             })?;
         data_ids.push(id);
     }
@@ -169,9 +181,14 @@ fn object(
             description.define_zeroinit(size);
         }
         description.set_align(align as u64);
-        module.define_data(data_ids[global_id], &description).map_err(|error| {
-            frontend.error(global.offset, format!("cannot emit {}: {error}", global.name))
-        })?;
+        module
+            .define_data(data_ids[global_id], &description)
+            .map_err(|error| {
+                frontend.error(
+                    global.offset,
+                    format!("cannot emit {}: {error}", global.name),
+                )
+            })?;
     }
 
     let mut unwind = Vec::new();
@@ -179,7 +196,7 @@ fn object(
         if function.body.is_none() {
             continue;
         }
-        unwind.push(define_function(
+        if let Some(function_unwind) = define_function(
             frontend,
             program,
             &function_ids,
@@ -187,11 +204,16 @@ fn object(
             &mut module,
             function_id,
             function,
-        )?);
+            options.windows_unwind,
+        )? {
+            unwind.push(function_unwind);
+        }
     }
 
     let mut product = module.finish();
-    emit_windows_unwind(&mut product, &unwind)?;
+    if options.windows_unwind {
+        emit_windows_unwind(&mut product, &unwind)?;
+    }
     product
         .emit()
         .map_err(|error| format!("cannot emit object file: {error}"))
@@ -219,7 +241,10 @@ fn function_signature(
 ) -> Result<ir::Signature, String> {
     let mut signature = module.make_signature();
     for parameter in &function.parameters {
-        if types.is_aggregate(*parameter) || types.is_function(*parameter) || types.is_void(*parameter) {
+        if types.is_aggregate(*parameter)
+            || types.is_function(*parameter)
+            || types.is_void(*parameter)
+        {
             return Err(format!(
                 "passing {} by value is not supported",
                 types.type_name(*parameter)
@@ -320,7 +345,8 @@ fn define_function(
     module: &mut ObjectModule,
     function_id: FunctionId,
     function: &hir::Function,
-) -> Result<FunctionUnwind, String> {
+    windows_abi: bool,
+) -> Result<Option<FunctionUnwind>, String> {
     let body = function
         .body
         .ok_or_else(|| frontend.error(function.offset, "missing function body"))?;
@@ -368,6 +394,7 @@ fn define_function(
             break_targets: Vec::new(),
             continue_targets: Vec::new(),
             labels,
+            windows_abi,
         };
 
         for (local, value) in function.parameters.iter().zip(arguments) {
@@ -384,22 +411,31 @@ fn define_function(
         emitter.builder.finalize(target);
     }
     module.define_function(id, &mut context).map_err(|error| {
-        frontend.error(function.offset, format!("cannot generate {}: {error}", function.name))
+        frontend.error(
+            function.offset,
+            format!("cannot generate {}: {error}", function.name),
+        )
     })?;
     let compiled = context
         .compiled_code()
         .ok_or_else(|| frontend.error(function.offset, "Cranelift produced no machine code"))?;
     let size = u32::try_from(compiled.code_buffer().len())
         .map_err(|_| frontend.error(function.offset, "function is too large"))?;
+    if !windows_abi {
+        return Ok(None);
+    }
     let info = compiled.create_unwind_info(module.isa()).map_err(|error| {
-        frontend.error(function.offset, format!("cannot generate unwind info: {error}"))
+        frontend.error(
+            function.offset,
+            format!("cannot generate unwind info: {error}"),
+        )
     })?;
     let Some(UnwindInfo::WindowsX64(info)) = info else {
         return Err(frontend.error(function.offset, "missing Windows x64 unwind info"));
     };
     let mut bytes = vec![0; info.emit_size()];
     info.emit(&mut bytes);
-    Ok(FunctionUnwind { id, size, bytes })
+    Ok(Some(FunctionUnwind { id, size, bytes }))
 }
 
 fn collect_labels(program: &hir::Program, statement: StmtId, labels: &mut Vec<String>) {
@@ -409,9 +445,18 @@ fn collect_labels(program: &hir::Program, statement: StmtId, labels: &mut Vec<St
                 collect_labels(program, *statement, labels);
             }
         }
-        StmtKind::Decl(_) | StmtKind::Expr(_) | StmtKind::Break | StmtKind::Continue
-        | StmtKind::Return(_) | StmtKind::Empty | StmtKind::Goto(_) => {}
-        StmtKind::If { then_branch, else_branch, .. } => {
+        StmtKind::Decl(_)
+        | StmtKind::Expr(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Return(_)
+        | StmtKind::Empty
+        | StmtKind::Goto(_) => {}
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
             collect_labels(program, *then_branch, labels);
             if let Some(else_branch) = else_branch {
                 collect_labels(program, *else_branch, labels);
@@ -445,6 +490,7 @@ struct Emitter<'a, 'b> {
     break_targets: Vec<Block>,
     continue_targets: Vec<Block>,
     labels: HashMap<String, Block>,
+    windows_abi: bool,
 }
 
 impl Emitter<'_, '_> {
@@ -503,8 +549,10 @@ impl Emitter<'_, '_> {
             .get(local)
             .ok_or_else(|| "missing local variable".to_string())?;
         let size = self.program.types.size_of(data.ty).ok_or_else(|| {
-            self.frontend
-                .error(data.offset, format!("local {} has an incomplete type", data.name))
+            self.frontend.error(
+                data.offset,
+                format!("local {} has an incomplete type", data.name),
+            )
         })?;
         let align = self.program.types.align_of(data.ty).max(1).min(16);
         let size = u32::try_from(size.max(1)).map_err(|_| "local variable is too large")?;
@@ -571,9 +619,9 @@ impl Emitter<'_, '_> {
         if self.program.types.is_void(result) {
             self.builder.ins().return_(&[]);
         } else {
-            let ty = self.ir_type(result).map_err(|message| {
-                self.frontend.error(function.offset, message)
-            })?;
+            let ty = self
+                .ir_type(result)
+                .map_err(|message| self.frontend.error(function.offset, message))?;
             let zero = match ty {
                 types::F32 => self.builder.ins().f32const(0.0),
                 types::F64 => self.builder.ins().f64const(0.0),
@@ -857,8 +905,11 @@ impl Emitter<'_, '_> {
                 };
                 self.builder.ins().fcmp(FloatCC::NotEqual, value, zero)
             }
-            TypeKind::Void | TypeKind::Array(_, _) | TypeKind::Function(_)
-            | TypeKind::Struct(_) | TypeKind::Union(_) => {
+            TypeKind::Void
+            | TypeKind::Array(_, _)
+            | TypeKind::Function(_)
+            | TypeKind::Struct(_)
+            | TypeKind::Union(_) => {
                 return Err(format!(
                     "cannot test value of type {}",
                     self.program.types.type_name(ty)
@@ -899,7 +950,10 @@ impl Emitter<'_, '_> {
                 Ok(None)
             }
             _ if self.program.types.is_aggregate(node.ty) => {
-                if matches!(node.kind, hir::ExprKind::Call { .. } | hir::ExprKind::Conditional { .. }) {
+                if matches!(
+                    node.kind,
+                    hir::ExprKind::Call { .. } | hir::ExprKind::Conditional { .. }
+                ) {
                     return Err("aggregate return values are not supported".into());
                 }
                 Ok(None)
@@ -1028,11 +1082,10 @@ impl Emitter<'_, '_> {
                 else_expr,
             } => {
                 let ir_ty = self.ir_type(ty)?;
-                let size = self
-                    .program
-                    .types
-                    .size_of(ty)
-                    .ok_or_else(|| self.frontend.error(at, "conditional has incomplete type"))?;
+                let size =
+                    self.program.types.size_of(ty).ok_or_else(|| {
+                        self.frontend.error(at, "conditional has incomplete type")
+                    })?;
                 let align = self.program.types.align_of(ty).max(1).min(16);
                 let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -1088,7 +1141,12 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Function(function) => self.function_addr(function),
             hir::ExprKind::String(bytes) => self.string_addr(&bytes),
             hir::ExprKind::Deref(inner) => self.eval_scalar(inner),
-            hir::ExprKind::Decay(inner) if matches!(self.program.types.kind(self.ty(inner)), TypeKind::Array(_, _) | TypeKind::Function(_)) => {
+            hir::ExprKind::Decay(inner)
+                if matches!(
+                    self.program.types.kind(self.ty(inner)),
+                    TypeKind::Array(_, _) | TypeKind::Function(_)
+                ) =>
+            {
                 self.addr(inner)
             }
             hir::ExprKind::Member { base, offset } => {
@@ -1108,7 +1166,10 @@ impl Emitter<'_, '_> {
                     .types
                     .pointee(pointer_ty)
                     .and_then(|element| self.program.types.size_of(element))
-                    .ok_or_else(|| self.frontend.error(node.offset, "subscripted type has no size"))?;
+                    .ok_or_else(|| {
+                        self.frontend
+                            .error(node.offset, "subscripted type has no size")
+                    })?;
                 let index_ty = self.ty(index);
                 let index = self.eval_scalar(index)?;
                 let index = self.extend_to_i64(index, index_ty, node.offset)?;
@@ -1120,17 +1181,28 @@ impl Emitter<'_, '_> {
                 };
                 Ok(self.builder.ins().iadd(pointer, offset))
             }
-            _ => Err(self.frontend.error(node.offset, "expression is not addressable")),
+            _ => Err(self
+                .frontend
+                .error(node.offset, "expression is not addressable")),
         }
     }
 
     fn load_at(&mut self, address: Value, offset: usize, ty: TypeId) -> Result<Value, String> {
         let ir_ty = self.ir_type(ty)?;
         let offset = i32::try_from(offset).map_err(|_| "load offset is too large".to_string())?;
-        Ok(self.builder.ins().load(ir_ty, self.mem_flags, address, offset))
+        Ok(self
+            .builder
+            .ins()
+            .load(ir_ty, self.mem_flags, address, offset))
     }
 
-    fn store_at(&mut self, address: Value, offset: usize, ty: TypeId, value: Value) -> Result<(), String> {
+    fn store_at(
+        &mut self,
+        address: Value,
+        offset: usize,
+        ty: TypeId,
+        value: Value,
+    ) -> Result<(), String> {
         let ir_ty = self.ir_type(ty)?;
         let actual = self.builder.func.dfg.value_type(value);
         if actual != ir_ty {
@@ -1140,7 +1212,9 @@ impl Emitter<'_, '_> {
             ));
         }
         let offset = i32::try_from(offset).map_err(|_| "store offset is too large".to_string())?;
-        self.builder.ins().store(self.mem_flags, value, address, offset);
+        self.builder
+            .ins()
+            .store(self.mem_flags, value, address, offset);
         Ok(())
     }
 
@@ -1189,22 +1263,42 @@ impl Emitter<'_, '_> {
         let end = offset.checked_add(size).ok_or("initializer is too large")?;
         while cursor + 8 <= end {
             let zero = self.builder.ins().iconst(types::I64, 0);
-            self.builder.ins().store(self.mem_flags, zero, base, i32::try_from(cursor).map_err(|_| "offset too large")?);
+            self.builder.ins().store(
+                self.mem_flags,
+                zero,
+                base,
+                i32::try_from(cursor).map_err(|_| "offset too large")?,
+            );
             cursor += 8;
         }
         if cursor + 4 <= end {
             let zero = self.builder.ins().iconst(types::I32, 0);
-            self.builder.ins().store(self.mem_flags, zero, base, i32::try_from(cursor).map_err(|_| "offset too large")?);
+            self.builder.ins().store(
+                self.mem_flags,
+                zero,
+                base,
+                i32::try_from(cursor).map_err(|_| "offset too large")?,
+            );
             cursor += 4;
         }
         if cursor + 2 <= end {
             let zero = self.builder.ins().iconst(types::I16, 0);
-            self.builder.ins().store(self.mem_flags, zero, base, i32::try_from(cursor).map_err(|_| "offset too large")?);
+            self.builder.ins().store(
+                self.mem_flags,
+                zero,
+                base,
+                i32::try_from(cursor).map_err(|_| "offset too large")?,
+            );
             cursor += 2;
         }
         if cursor < end {
             let zero = self.builder.ins().iconst(types::I8, 0);
-            self.builder.ins().store(self.mem_flags, zero, base, i32::try_from(cursor).map_err(|_| "offset too large")?);
+            self.builder.ins().store(
+                self.mem_flags,
+                zero,
+                base,
+                i32::try_from(cursor).map_err(|_| "offset too large")?,
+            );
         }
         Ok(())
     }
@@ -1212,7 +1306,8 @@ impl Emitter<'_, '_> {
     fn write_bytes(&mut self, base: Value, offset: usize, bytes: &[u8]) -> Result<(), String> {
         for (index, byte) in bytes.iter().enumerate() {
             let value = self.builder.ins().iconst(types::I8, i64::from(*byte));
-            let at = i32::try_from(offset + index).map_err(|_| "initializer offset is too large")?;
+            let at =
+                i32::try_from(offset + index).map_err(|_| "initializer offset is too large")?;
             self.builder.ins().store(self.mem_flags, value, base, at);
         }
         Ok(())
@@ -1228,23 +1323,63 @@ impl Emitter<'_, '_> {
     ) -> Result<(), String> {
         let mut offset = 0usize;
         while offset + 8 <= size {
-            let value = self.builder.ins().load(types::I64, self.mem_flags, source, (source_offset + offset) as i32);
-            self.builder.ins().store(self.mem_flags, value, destination, (destination_offset + offset) as i32);
+            let value = self.builder.ins().load(
+                types::I64,
+                self.mem_flags,
+                source,
+                (source_offset + offset) as i32,
+            );
+            self.builder.ins().store(
+                self.mem_flags,
+                value,
+                destination,
+                (destination_offset + offset) as i32,
+            );
             offset += 8;
         }
         if offset + 4 <= size {
-            let value = self.builder.ins().load(types::I32, self.mem_flags, source, (source_offset + offset) as i32);
-            self.builder.ins().store(self.mem_flags, value, destination, (destination_offset + offset) as i32);
+            let value = self.builder.ins().load(
+                types::I32,
+                self.mem_flags,
+                source,
+                (source_offset + offset) as i32,
+            );
+            self.builder.ins().store(
+                self.mem_flags,
+                value,
+                destination,
+                (destination_offset + offset) as i32,
+            );
             offset += 4;
         }
         if offset + 2 <= size {
-            let value = self.builder.ins().load(types::I16, self.mem_flags, source, (source_offset + offset) as i32);
-            self.builder.ins().store(self.mem_flags, value, destination, (destination_offset + offset) as i32);
+            let value = self.builder.ins().load(
+                types::I16,
+                self.mem_flags,
+                source,
+                (source_offset + offset) as i32,
+            );
+            self.builder.ins().store(
+                self.mem_flags,
+                value,
+                destination,
+                (destination_offset + offset) as i32,
+            );
             offset += 2;
         }
         if offset < size {
-            let value = self.builder.ins().load(types::I8, self.mem_flags, source, (source_offset + offset) as i32);
-            self.builder.ins().store(self.mem_flags, value, destination, (destination_offset + offset) as i32);
+            let value = self.builder.ins().load(
+                types::I8,
+                self.mem_flags,
+                source,
+                (source_offset + offset) as i32,
+            );
+            self.builder.ins().store(
+                self.mem_flags,
+                value,
+                destination,
+                (destination_offset + offset) as i32,
+            );
         }
         Ok(())
     }
@@ -1391,7 +1526,12 @@ impl Emitter<'_, '_> {
         })
     }
 
-    fn convert_integer_to_i64(&mut self, value: Value, from: TypeId, at: usize) -> Result<Value, String> {
+    fn convert_integer_to_i64(
+        &mut self,
+        value: Value,
+        from: TypeId,
+        at: usize,
+    ) -> Result<Value, String> {
         if self.program.types.is_pointer(from) {
             return Ok(value);
         }
@@ -1401,7 +1541,12 @@ impl Emitter<'_, '_> {
         self.extend_to_i64(value, from, at)
     }
 
-    fn scale_pointer_index(&mut self, index: Value, index_ty: TypeId, pointer_ty: TypeId) -> Result<Value, String> {
+    fn scale_pointer_index(
+        &mut self,
+        index: Value,
+        index_ty: TypeId,
+        pointer_ty: TypeId,
+    ) -> Result<Value, String> {
         let index = self.extend_to_i64(index, index_ty, 0)?;
         let size = self
             .program
@@ -1423,16 +1568,32 @@ impl Emitter<'_, '_> {
     fn integer_compare(&mut self, cc: IntCC, signed: bool) -> IntCC {
         match cc {
             IntCC::SignedLessThan | IntCC::UnsignedLessThan => {
-                if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan }
+                if signed {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::UnsignedLessThan
+                }
             }
             IntCC::SignedLessThanOrEqual | IntCC::UnsignedLessThanOrEqual => {
-                if signed { IntCC::SignedLessThanOrEqual } else { IntCC::UnsignedLessThanOrEqual }
+                if signed {
+                    IntCC::SignedLessThanOrEqual
+                } else {
+                    IntCC::UnsignedLessThanOrEqual
+                }
             }
             IntCC::SignedGreaterThan | IntCC::UnsignedGreaterThan => {
-                if signed { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan }
+                if signed {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                }
             }
             IntCC::SignedGreaterThanOrEqual | IntCC::UnsignedGreaterThanOrEqual => {
-                if signed { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual }
+                if signed {
+                    IntCC::SignedGreaterThanOrEqual
+                } else {
+                    IntCC::UnsignedGreaterThanOrEqual
+                }
             }
             other => other,
         }
@@ -1455,14 +1616,23 @@ impl Emitter<'_, '_> {
             let short_block = self.new_block();
             let merge_block = self.new_block();
             if op == BinaryOp::LogicalAnd {
-                self.builder.ins().brif(condition, right_block, &[], short_block, &[]);
+                self.builder
+                    .ins()
+                    .brif(condition, right_block, &[], short_block, &[]);
             } else {
-                self.builder.ins().brif(condition, short_block, &[], right_block, &[]);
+                self.builder
+                    .ins()
+                    .brif(condition, short_block, &[], right_block, &[]);
             }
             self.terminated = true;
             self.switch_to(short_block);
-            let short_value = self.builder.ins().iconst(types::I32, i64::from(op == BinaryOp::LogicalOr));
-            self.builder.ins().store(self.mem_flags, short_value, address, 0);
+            let short_value = self
+                .builder
+                .ins()
+                .iconst(types::I32, i64::from(op == BinaryOp::LogicalOr));
+            self.builder
+                .ins()
+                .store(self.mem_flags, short_value, address, 0);
             self.jump_to(merge_block);
             self.switch_to(right_block);
             let right_ty = self.ty(right);
@@ -1472,7 +1642,10 @@ impl Emitter<'_, '_> {
             self.builder.ins().store(self.mem_flags, value, address, 0);
             self.jump_to(merge_block);
             self.switch_to(merge_block);
-            return Ok(self.builder.ins().load(types::I32, self.mem_flags, address, 0));
+            return Ok(self
+                .builder
+                .ins()
+                .load(types::I32, self.mem_flags, address, 0));
         }
 
         let left_ty = self.ty(left);
@@ -1502,7 +1675,11 @@ impl Emitter<'_, '_> {
                             difference
                         });
                     }
-                    let pointer = if left_pointer { left_value } else { right_value };
+                    let pointer = if left_pointer {
+                        left_value
+                    } else {
+                        right_value
+                    };
                     if left_pointer && right_pointer {
                         unreachable!();
                     }
@@ -1539,7 +1716,9 @@ impl Emitter<'_, '_> {
                     } else if op == BinaryOp::Divide {
                         self.builder.ins().fdiv(left_value, right_value)
                     } else {
-                        return Err(self.frontend.error(at, "% cannot be applied to floating point"));
+                        return Err(self
+                            .frontend
+                            .error(at, "% cannot be applied to floating point"));
                     });
                 }
                 let unsigned = self.program.types.is_unsigned(left_ty);
@@ -1681,7 +1860,11 @@ impl Emitter<'_, '_> {
                         BinaryOp::Subtract => self.builder.ins().fsub(old, right),
                         BinaryOp::Multiply => self.builder.ins().fmul(old, right),
                         BinaryOp::Divide => self.builder.ins().fdiv(old, right),
-                        _ => return Err(self.frontend.error(at, "invalid floating compound assignment")),
+                        _ => {
+                            return Err(self
+                                .frontend
+                                .error(at, "invalid floating compound assignment"));
+                        }
                     }
                 } else {
                     let unsigned = self.program.types.is_unsigned(op_ty);
@@ -1734,7 +1917,9 @@ impl Emitter<'_, '_> {
                     .pointee(target_ty)
                     .and_then(|element| self.program.types.size_of(element))
                     .unwrap_or(0);
-                self.builder.ins().iadd_imm_s(old, i64::from(delta) * size as i64)
+                self.builder
+                    .ins()
+                    .iadd_imm_s(old, i64::from(delta) * size as i64)
             }
             TypeKind::Float => {
                 let one = self.builder.ins().f32const(delta as f32);
@@ -1752,9 +1937,7 @@ impl Emitter<'_, '_> {
                     self.builder.ins().fsub(old, one)
                 }
             }
-            TypeKind::Bool => {
-                self.builder.ins().iconst(types::I8, i64::from(delta > 0))
-            }
+            TypeKind::Bool => self.builder.ins().iconst(types::I8, i64::from(delta > 0)),
             _ => self.builder.ins().iadd_imm_s(old, i64::from(delta)),
         };
         self.store_at(destination, 0, target_ty, new)?;
@@ -1762,18 +1945,18 @@ impl Emitter<'_, '_> {
         Ok(if prefix { new } else { old })
     }
 
-    fn emit_call(
-        &mut self,
-        callee: ExprId,
-        arguments: &[ExprId],
-    ) -> Result<Option<Value>, String> {
+    fn emit_call(&mut self, callee: ExprId, arguments: &[ExprId]) -> Result<Option<Value>, String> {
         let callee_expr = self.expr(callee);
         let callee_ty = callee_expr.ty;
         let TypeKind::Pointer(pointee) = self.program.types.kind(callee_ty).clone() else {
-            return Err(self.frontend.error(callee_expr.offset, "called object is not callable"));
+            return Err(self
+                .frontend
+                .error(callee_expr.offset, "called object is not callable"));
         };
         let TypeKind::Function(function_type) = self.program.types.kind(pointee).clone() else {
-            return Err(self.frontend.error(callee_expr.offset, "called object is not callable"));
+            return Err(self
+                .frontend
+                .error(callee_expr.offset, "called object is not callable"));
         };
         let target = self.eval_scalar(callee)?;
         let mut signature = self.module.make_signature();
@@ -1781,7 +1964,9 @@ impl Emitter<'_, '_> {
         let fixed = function_type.parameters.len();
         for (index, argument) in arguments.iter().enumerate() {
             let argument_ty = self.ty(*argument);
-            if self.program.types.is_aggregate(argument_ty) || self.program.types.is_void(argument_ty) {
+            if self.program.types.is_aggregate(argument_ty)
+                || self.program.types.is_void(argument_ty)
+            {
                 return Err(self.frontend.error(
                     self.program.expr(*argument).offset,
                     "cannot pass this argument by value",
@@ -1793,7 +1978,7 @@ impl Emitter<'_, '_> {
             if actual != ir_ty {
                 return Err("internal argument type mismatch".into());
             }
-            if function_type.variadic && index >= fixed {
+            if self.windows_abi && function_type.variadic && index >= fixed {
                 // Windows x64 variadic arguments occupy one 8-byte positional slot
                 // each. Floating-point values are passed in the corresponding
                 // general-purpose register (their XMM copy is not what the UCRT
@@ -1823,9 +2008,17 @@ impl Emitter<'_, '_> {
 
     fn value_to_vararg_slot(&mut self, value: Value, ty: TypeId) -> Result<Value, String> {
         match self.program.types.kind(ty) {
-            TypeKind::Double => Ok(self.builder.ins().bitcast(types::I64, MemFlagsData::new(), value)),
+            TypeKind::Double => {
+                Ok(self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), value))
+            }
             TypeKind::Float => {
-                let bits = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), value);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MemFlagsData::new(), value);
                 Ok(self.builder.ins().uextend(types::I64, bits))
             }
             TypeKind::Pointer(_) | TypeKind::LongLong | TypeKind::ULongLong => Ok(value),

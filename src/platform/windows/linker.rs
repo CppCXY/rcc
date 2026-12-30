@@ -5,17 +5,20 @@
 //! directories discovered from the installed Visual Studio/Windows SDK, and
 //! passes the target objects directly to the linker.
 
-mod discovery;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::toolchain::MsvcEnvironment;
+use super::environment::MsvcEnvironment;
+use super::linker_discovery;
 
 /// Build an executable (or DLL with `-shared`) from COFF objects.
-pub fn link(inputs: &[PathBuf], output: &Path, extra_arguments: &[String]) -> Result<(), String> {
-    let environment = MsvcEnvironment::discover()?;
-    let linker = discovery::find(&environment)?;
+pub(super) fn link(
+    environment: &MsvcEnvironment,
+    inputs: &[PathBuf],
+    output: &Path,
+    extra_arguments: &[String],
+) -> Result<(), String> {
+    let linker = linker_discovery::find(environment)?;
     let arguments = command_arguments(&environment, output, extra_arguments)?;
 
     let mut command = Command::new(&linker);

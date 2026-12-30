@@ -15,12 +15,19 @@ use crate::ir;
 pub struct Options {
     /// Cranelift spelling: `none`, `speed` or `speed_and_size`.
     pub opt_level: String,
+    /// Target triple understood by Cranelift, selected by the platform layer.
+    pub target: String,
+    /// Whether to emit the Windows x64 `.pdata`/`.xdata` unwind tables and use
+    /// the Windows x64 variadic calling convention.
+    pub windows_unwind: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             opt_level: "none".to_string(),
+            target: String::new(),
+            windows_unwind: false,
         }
     }
 }

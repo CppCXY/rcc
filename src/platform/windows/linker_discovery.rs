@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::toolchain::{MsvcEnvironment, resolve_tool};
+use super::environment::{MsvcEnvironment, resolve_tool};
 
 pub fn find(environment: &MsvcEnvironment) -> Result<PathBuf, String> {
     if let Some(named) = std::env::var_os("RCC_LINKER") {
