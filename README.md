@@ -11,6 +11,8 @@ Compilation and preprocessing do not invoke GCC, Clang, or MSVC `cl`, and
 linking does not use a GCC or Clang link driver. System headers, libraries,
 linkers, and disassemblers come from the local installation.
 
+The current project is only intended to verify whether the parsing functionality of cpp_parser and cpp_toolchain is correct. Since supporting C++ requires many features to be implemented, there are no plans to do so.
+
 ## Supported targets
 
 | Target | Triple | ABI | Object format |
