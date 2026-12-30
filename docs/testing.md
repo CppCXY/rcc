@@ -1,0 +1,135 @@
+# Testing
+
+## Local checks
+
+Run the same checks as CI before committing:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+## Test suites
+
+### Unit tests
+
+Unit tests live beside the implementation. They cover type interning and
+qualifiers, GCC predefined macros and feature queries, lowering support,
+System V ABI classification and argument/return planning, Linux linker
+argument expansion, and object generation.
+
+The System V ABI tests and the Cranelift object tests can run on either host
+operating system. The object tests use a test platform for Linux and inspect
+generated ELF objects, including `.eh_frame` and variadic thunks.
+
+### Windows integration tests
+
+The integration target in `tests/driver.rs` is enabled only on Windows x64. It
+compiles, links, and runs generated programs. Coverage includes:
+
+- stdio programs, variadic calls and definitions, and aggregate calling
+  conventions;
+- local includes, macro operators, guarded recursive includes, `#include`,
+  `-include`, and GCC-style driver options;
+- multi-file compilation, dependency files, and linking existing objects;
+- Windows COFF unwinding, `setjmp`/`longjmp`, and volatile locals across
+  `longjmp`;
+- computed goto, label tables, dense switch tables, and deep left-associative
+  expressions;
+- type qualifiers, long double declarations, and target-sized integer types;
+- compilation and execution with an empty `PATH` and with `CC`, `CXX`,
+  `RCC_LINKER`, and `RCC_DUMPBIN` removed, demonstrating that no external
+  compiler is required;
+- disassembly through the installed MSVC toolchain without LLVM or Clang on
+  `PATH`.
+
+Because these tests link with the MSVC toolchain and execute Windows
+executables, they do not run on Linux. The Ubuntu CI job runs the unit tests
+instead; it does not exercise the Linux linker or an executable on a real
+Linux host. Linux runtime behavior still requires validation on a Linux
+machine.
+
+## Optional Linux fixtures
+
+The Linux fixture tests are marked ignored because they require local fixture
+files. Set the following environment variables and run the ignored tests:
+
+```sh
+RCC_TEST_LINUX_SYSROOT=/path/to/sysroot \
+RCC_TEST_GCC_INCLUDE=/path/to/sysroot/usr/lib/gcc/x86_64-linux-gnu/12/include \
+RCC_TEST_LUA_SRC=/path/to/lua-5.5.0/src \
+cargo test -- --ignored
+```
+
+- `RCC_TEST_LINUX_SYSROOT` and `RCC_TEST_GCC_INCLUDE` enable Linux header
+  discovery and compilations of real system headers. They are required by the
+  Linux environment test and the system-header compilation test.
+- `RCC_TEST_LUA_SRC` additionally enables compilation of Lua Linux sources.
+  The test compiles the sources to object files but does not link or execute
+  them.
+- `RCC_TEST_LUA_OBJECT_DIR` optionally saves each compiled Lua object file for
+  later inspection or manual linking.
+- `RCC_TEST_KEEP_ELF` optionally writes ELF objects from the cross-target
+  object tests to a file for inspection.
+
+These tests validate System V ABI object generation and can run on a non-Linux
+host when the fixture paths are available.
+
+## cJSON acceptance test
+
+The cJSON 1.7.18 sources are a local acceptance corpus and are not committed.
+The repository ignores `corpus/`. To enable the test, place upstream `cJSON.c`
+and `cJSON.h` in that directory:
+
+```text
+corpus/
+  cJSON.c
+  cJSON.h
+```
+
+The Windows integration test compiles the full cJSON implementation (about
+2,700 lines) with an embedded smoke program using `-O2` and
+`-DCJSON_HIDE_SYMBOLS`. It checks:
+
+- parsing of objects, arrays, numbers, booleans, and null;
+- `cJSON_PrintUnformatted` round trips;
+- `cJSON_CreateObject`, `cJSON_Add*`, and `cJSON_Duplicate`;
+- strict string comparison of the constructed output.
+
+The test is not marked ignored. If the two corpus files are absent, it prints a
+skip message and returns without compiling cJSON. Run it explicitly with:
+
+```powershell
+cargo test --test driver compiles_real_cjson_parser_and_printer -- --nocapture
+```
+
+## Continuous integration
+
+### CI workflow
+
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) runs on pushes to
+`master` and `main`, on pull requests, and on manual dispatch:
+
+- **Format** (`ubuntu-latest`): `cargo fmt --all -- --check`.
+- **Clippy and test** (`ubuntu-latest` and `windows-latest`):
+  `cargo clippy --all-targets --locked -- -D warnings` followed by
+  `cargo test --locked`.
+
+The Windows job runs both unit and integration tests. The Ubuntu job runs the
+unit tests, which include System V ABI and ELF object-generation checks, but
+not the Windows-only integration target.
+
+### Build workflow
+
+[.github/workflows/build.yml](../.github/workflows/build.yml) runs on manual
+dispatch and on pushes of `v*` tags. It builds release binaries with
+`cargo build --release --locked --target <target>` and uploads them as workflow
+artifacts:
+
+| Runner | Target | Artifact | Binary |
+| --- | --- | --- | --- |
+| `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `rcc-linux-x64` | `target/x86_64-unknown-linux-gnu/release/rcc` |
+| `windows-latest` | `x86_64-pc-windows-msvc` | `rcc-windows-x64` | `target/x86_64-pc-windows-msvc/release/rcc.exe` |
+
+The workflow uploads build artifacts; it does not create a GitHub Release.
