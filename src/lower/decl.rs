@@ -73,10 +73,7 @@ impl Lowerer<'_> {
     }
 
     fn system_declaration(&mut self, node: &CppSyntaxNode) {
-        let was_system = self.in_system_declaration;
-        self.in_system_declaration = true;
         self.system_declaration_inner(node);
-        self.in_system_declaration = was_system;
     }
 
     fn system_declaration_inner(&mut self, node: &CppSyntaxNode) {
@@ -283,13 +280,7 @@ impl Lowerer<'_> {
         }
 
         self.scopes.push(Scope::default());
-        if function_type.variadic && !function_type.internal_variadic_abi {
-            return Err(self.error(
-                node,
-                "variadic definition does not have an internally callable type",
-            ));
-        }
-        self.program.functions[id].variadic_list = function_type.internal_variadic_abi.then(|| {
+        self.program.functions[id].variadic_list = function_type.variadic.then(|| {
             let char_ty = self.program.types.primitive(TypeKind::Char);
             let ty = self.program.types.pointer_to(char_ty);
             let local = self.program.locals.len();
@@ -326,11 +317,16 @@ impl Lowerer<'_> {
             locals.push(local);
         }
         self.program.functions[id].parameters = locals;
+        self.program.functions[id].label_ids.clear();
+        self.program.functions[id].label_base = self.label_value_counter;
 
         self.current = Some(FunctionState {
             function: id,
             result: function_type.result,
             labels: std::collections::HashMap::new(),
+            label_ids: std::collections::HashMap::new(),
+            label_references: Vec::new(),
+            next_label_id: self.label_value_counter,
             gotos: Vec::new(),
             loop_depth: 0,
             switch_depth: 0,
@@ -350,6 +346,15 @@ impl Lowerer<'_> {
                     .error(*at, format!("goto to undefined label {label}")));
             }
         }
+        for (label, at) in &state.label_references {
+            if !state.labels.contains_key(label) {
+                return Err(self
+                    .frontend
+                    .error(*at, format!("address of undefined label {label}")));
+            }
+        }
+        self.program.functions[id].label_ids = state.label_ids;
+        self.label_value_counter = state.next_label_id;
         self.scopes.pop();
         self.program.functions[id].body =
             Some(self.add_stmt(StmtKind::Block(statements), offset(node)));
@@ -405,6 +410,8 @@ impl Lowerer<'_> {
             ty,
             parameters: Vec::new(),
             variadic_list: None,
+            label_ids: std::collections::HashMap::new(),
+            label_base: 0,
             body: None,
             is_static,
             offset: at,
@@ -1040,7 +1047,6 @@ impl Lowerer<'_> {
                     result: base,
                     parameters,
                     variadic,
-                    internal_variadic_abi: variadic && !self.in_system_declaration,
                 }))
             }
             _ => Ok(base),

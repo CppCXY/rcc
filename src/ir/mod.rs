@@ -7,6 +7,8 @@
 
 pub mod types;
 
+use std::collections::HashMap;
+
 use self::types::{TypeId, TypeTable};
 
 pub type LocalId = usize;
@@ -76,8 +78,14 @@ pub struct Function {
     /// Always a `TypeKind::Function` in the arena.
     pub ty: TypeId,
     pub parameters: Vec<LocalId>,
-    /// Hidden local receiving the pointer to the caller-built variadic argument slots.
+    /// Hidden local receiving the pointer to the first unnamed argument in the
+    /// Windows x64 variadic home area.
     pub variadic_list: Option<LocalId>,
+    /// Stable identifier for each user label. GNU label-address expressions
+    /// use these globally unique identifiers as pointer-sized values, and
+    /// computed gotos dispatch on them relative to `label_base`.
+    pub label_ids: HashMap<String, u64>,
+    pub label_base: u64,
     pub body: Option<StmtId>,
     pub is_static: bool,
     pub offset: usize,
@@ -146,6 +154,7 @@ pub enum StmtKind {
     },
     Label(String),
     Goto(String),
+    ComputedGoto(ExprId),
     Break,
     Continue,
     Return(Option<ExprId>),
@@ -197,6 +206,7 @@ pub enum ExprKind {
     Global(GlobalId),
     Function(FunctionId),
     String(Vec<u8>),
+    LabelAddress(u64),
     Decay(ExprId),
     Deref(ExprId),
     Member {

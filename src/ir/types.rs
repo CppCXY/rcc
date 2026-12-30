@@ -19,10 +19,6 @@ pub struct FunctionType {
     pub result: TypeId,
     pub parameters: Vec<TypeId>,
     pub variadic: bool,
-    /// Variadic user functions use an internal ABI: the caller passes a pointer to a
-    /// contiguous array of 8-byte argument slots as an additional first parameter.
-    /// System declarations such as `printf` keep the platform's native ABI.
-    pub internal_variadic_abi: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

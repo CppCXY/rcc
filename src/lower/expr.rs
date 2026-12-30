@@ -152,6 +152,8 @@ impl Lowerer<'_> {
                 ty,
                 parameters: Vec::new(),
                 variadic_list: None,
+                label_ids: std::collections::HashMap::new(),
+                label_base: 0,
                 body: None,
                 is_static: false,
                 offset: at_offset,
@@ -168,6 +170,8 @@ impl Lowerer<'_> {
                 ty,
                 parameters: Vec::new(),
                 variadic_list: None,
+                label_ids: std::collections::HashMap::new(),
+                label_base: 0,
                 body: None,
                 is_static: false,
                 offset: at_offset,
@@ -211,6 +215,21 @@ impl Lowerer<'_> {
             return self.sizeof_expression(node, true);
         }
         let at = offset(node);
+        if direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::LogicalAnd)) {
+            let tokens: Vec<_> = direct_tokens(node)
+                .filter(|token| !is_trivia(token))
+                .collect();
+            if tokens.len() == 2 && tokens[1].kind() == CppKind::Token(Tok::Identifier) {
+                let name = tokens[1].text().to_string();
+                let id = self.label_id(&name);
+                if let Some(state) = &mut self.current {
+                    state.label_references.push((name, at));
+                }
+                let void_ty = self.program.types.void();
+                let ty = self.program.types.pointer_to(void_ty);
+                return Ok(self.add_expr(ExprKind::LabelAddress(id), ty, at));
+            }
+        }
         let operand_node =
             single_child(node).ok_or_else(|| self.error(node, "invalid unary expression"))?;
         let op_token = direct_tokens(node)

@@ -569,6 +569,7 @@ impl Lowerer<'_> {
                 &self.program.types,
                 ty,
             ))),
+            ExprKind::LabelAddress(id) => Ok(ConstValue::Int(*id as i128)),
             ExprKind::Float(value) => Ok(ConstValue::Float(*value)),
             ExprKind::String(bytes) => Ok(ConstValue::Address(ConstAddress {
                 target: RelocTarget::String(bytes.clone()),

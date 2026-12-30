@@ -42,8 +42,8 @@ pub fn lower(frontend: &Frontend, platform: &dyn Platform) -> Result<ir::Program
         switch_stack: Vec::new(),
         static_counter: 0,
         label_counter: 0,
+        label_value_counter: 0,
         user_functions: Vec::new(),
-        in_system_declaration: false,
     };
     lowerer.run()?;
     Ok(lowerer.program)
@@ -74,6 +74,9 @@ pub(super) struct FunctionState {
     pub(super) function: FunctionId,
     pub(super) result: TypeId,
     pub(super) labels: HashMap<String, usize>,
+    pub(super) label_ids: HashMap<String, u64>,
+    pub(super) label_references: Vec<(String, usize)>,
+    pub(super) next_label_id: u64,
     pub(super) gotos: Vec<(String, usize)>,
     pub(super) loop_depth: usize,
     pub(super) switch_depth: usize,
@@ -110,10 +113,8 @@ pub(super) struct Lowerer<'a> {
     pub(super) switch_stack: Vec<SwitchContext>,
     pub(super) static_counter: usize,
     pub(super) label_counter: usize,
+    pub(super) label_value_counter: u64,
     pub(super) user_functions: Vec<(String, usize)>,
-    /// Set while processing a declaration that came from a system header, so its
-    /// function types keep the platform ABI instead of rcc's internal variadic ABI.
-    pub(super) in_system_declaration: bool,
 }
 
 impl Lowerer<'_> {

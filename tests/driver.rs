@@ -759,3 +759,292 @@ fn writes_compiler_style_dependency_files() {
     assert!(text.contains("value.h"), "{text}");
     assert!(!text.contains("inactive.h"), "{text}");
 }
+
+#[test]
+fn passes_and_returns_structs_by_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("aggregates.c");
+    let executable = dir.path().join("aggregates.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct { unsigned char a; } S1;
+typedef struct { unsigned short a; } S2;
+typedef struct { unsigned int a; } S4;
+typedef struct { unsigned long long a; } S8;
+typedef struct { unsigned char a, b, c; } S3;
+typedef struct { unsigned long long a, b; } S16;
+typedef struct { unsigned long long a, b, c; } S24;
+typedef union {
+    unsigned long long bits;
+    struct { unsigned int lo, hi; } parts;
+} U8;
+
+static S1 f1(S1 x) { x.a += 1; return x; }
+static S2 f2(S2 x) { x.a += 2; return x; }
+static S4 f4(S4 x) { x.a += 3; return x; }
+static S8 f8(S8 x) { x.a += 4; return x; }
+static S3 f3(S3 x) { x.a += 1; x.b += 2; x.c += 3; return x; }
+static S16 f16(S16 x) { x.a += 10; x.b += 20; return x; }
+static S24 f24(S24 x) { x.a += 100; x.b += 200; x.c += 300; return x; }
+static U8 fu8(U8 x) { x.parts.lo += 5; return x; }
+static unsigned long long sum16(S16 x, S16 y, unsigned long long z) {
+    return x.a + x.b + y.a + y.b + z;
+}
+static S24 call24(S24 (*fn)(S24), S24 value) { return fn(value); }
+
+int main(void) {
+    S1 i1 = {10};
+    S2 i2 = {20};
+    S4 i4 = {30};
+    S8 i8 = {40};
+    S3 i3 = {1, 2, 3};
+    S16 i16 = {1, 2};
+    S24 i24 = {3, 4, 5};
+    U8 iu = {.bits = 0x0000000100000002ULL};
+    S16 left = {7, 8};
+    S16 right = {9, 10};
+    int choose = 0;
+
+    S1 o1 = f1(i1);
+    S2 o2 = f2(i2);
+    S4 o4 = f4(i4);
+    S8 o8 = f8(i8);
+    S3 o3 = f3(i3);
+    S16 o16 = f16(i16);
+    S24 o24 = call24(f24, i24);
+    U8 ou = fu8(iu);
+    S16 picked = choose ? left : right;
+    S8 (*fp)(S8) = f8;
+    S8 fpout = fp(i8);
+    unsigned long long summed = sum16(left, right, 11);
+    div_t dv = div(17, 5);
+
+    printf("%u %u %u %llu %u %u %u %llu %llu %u %llu %llu %llu %llu %llu %llu %llu %llu %u\n",
+        o1.a, o2.a, o4.a, o8.a, o3.a, o3.b, o3.c, o16.a, o16.b,
+        ou.bits == 0x0000000100000007ULL, o24.a, o24.b, o24.c,
+        picked.a, picked.b, summed, (unsigned long long)dv.quot,
+        (unsigned long long)dv.rem, fpout.a);
+    return !(o1.a == 11 && o2.a == 22 && o4.a == 33 && o8.a == 44
+             && o3.a == 2 && o3.b == 4 && o3.c == 6
+             && o16.a == 11 && o16.b == 22
+             && ou.bits == 0x0000000100000007ULL
+             && o24.a == 103 && o24.b == 204 && o24.c == 305
+             && picked.a == 9 && picked.b == 10 && picked.a + picked.b == 19
+             && summed == 45 && dv.quot == 3 && dv.rem == 2 && fpout.a == 44);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.stdout,
+        b"11 22 33 44 2 4 6 11 22 1 103 204 305 9 10 45 3 2 44\r\n"
+    );
+}
+
+#[test]
+fn uses_mixed_standard_variadic_arguments_and_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("standard-variadic.c");
+    let executable = dir.path().join("standard-variadic.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdarg.h>
+#include <stdio.h>
+
+typedef struct { unsigned long long a, b, c; } Big;
+
+static double mixed(double base, int count, ...) {
+    va_list ap;
+    double sum = base;
+    va_start(ap, count);
+    for (int i = 0; i < count; i++)
+        sum += va_arg(ap, double);
+    va_end(ap);
+    return sum;
+}
+
+static long many_named(int a, int b, int c, int d, int e, ...) {
+    va_list ap;
+    long sum = a + b + c + d + e;
+    va_start(ap, e);
+    for (int i = 0; i < 5; i++)
+        sum += va_arg(ap, int);
+    va_end(ap);
+    return sum;
+}
+
+static Big big_result(int n, ...) {
+    Big result = {0, 0, 0};
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        result.a += va_arg(ap, int);
+    result.b = result.a * 2;
+    result.c = result.a * 3;
+    va_end(ap);
+    return result;
+}
+
+static int via_pointer(int (*fn)(int, ...), int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    int x = va_arg(ap, int);
+    int y = va_arg(ap, int);
+    int z = va_arg(ap, int);
+    va_end(ap);
+    return fn(count, x, y, z);
+}
+
+static int sum(int count, ...) {
+    va_list ap;
+    int total = 0;
+    va_start(ap, count);
+    for (int i = 0; i < count; i++)
+        total += va_arg(ap, int);
+    va_end(ap);
+    return total;
+}
+
+int main(void) {
+    double d = mixed(1.5, 4, 2.25, 3.5, 4.75, 5.0);
+    long m = many_named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    Big b = big_result(3, 10, 20, 30);
+    int p = via_pointer(sum, 3, 7, 8, 9);
+    char buffer[64];
+    int w = snprintf(buffer, sizeof buffer, "%.2f:%d", 1.5, 7);
+    printf("%.2f %ld %llu %llu %llu %d %s %d\n", d, m, b.a, b.b, b.c, p, buffer, w);
+    return !(d == 17.0 && m == 55 && b.a == 60 && b.b == 120 && b.c == 180
+             && p == 24 && w == 6 && buffer[0] == '1' && buffer[1] == '.'
+             && buffer[2] == '5' && buffer[3] == '0' && buffer[4] == ':'
+             && buffer[5] == '7');
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"17.00 55 60 120 180 24 1.50:7 6\r\n");
+}
+
+#[test]
+fn supports_gnu_label_addresses_and_computed_goto() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("computed-goto.c");
+    let executable = dir.path().join("computed-goto.exe");
+    std::fs::write(
+        &input,
+        r#"#include <stdio.h>
+
+static void *identity(void *pointer) { return pointer; }
+static void *foreign_label(void);
+
+static int run(int *sequence, int count) {
+    static const void *const table[] = { &&first, &&second, &&third };
+    int index = 0;
+    int sum = 0;
+    void *saved = 0;
+    goto *identity(table[sequence[0]]);
+first:
+    saved = &&first;
+    sum += 1;
+    if (++index >= count) goto finished;
+    goto *table[sequence[index]];
+second:
+    sum += 2;
+    if (++index >= count) goto finished;
+    goto *table[sequence[index]];
+third:
+    sum += 3;
+    if (++index >= count) goto finished;
+    goto *table[sequence[index]];
+finished:
+    return sum + (saved == &&first ? 100 : 0)
+        + (saved != foreign_label() ? 0 : 1000);
+}
+
+static void *foreign_label(void) {
+    return &&foreign;
+foreign:
+    return 0;
+}
+
+static int local_table(void) {
+    void *table[2] = { &&left, &&right };
+    goto *table[1];
+left:
+    return 1;
+right:
+    return 2;
+}
+
+int main(void) {
+    int sequence[5] = {2, 0, 1, 1, 2};
+    int result = run(sequence, 5);
+    int local = local_table();
+    printf("%d %d\n", result, local);
+    return !(result == 111 && local == 2);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"111 2\r\n");
+}
+
+#[test]
+fn longjmp_unwinds_real_stack_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("setjmp-frames.c");
+    let executable = dir.path().join("setjmp-frames.exe");
+    std::fs::write(
+        &input,
+        r#"#include <setjmp.h>
+#include <stdio.h>
+
+static jmp_buf environment;
+
+static void descend(int depth) {
+    volatile char local[96];
+    local[0] = (char)depth;
+    if (depth == 0)
+        longjmp(environment, 17);
+    descend(depth - 1);
+    local[1] = local[0];
+}
+
+int main(void) {
+    _JUMP_BUFFER *buffer = (_JUMP_BUFFER *)environment;
+    int value = setjmp(environment);
+    if (value == 0) {
+        if (buffer->Frame == 0) {
+            printf("null frame\n");
+            return 2;
+        }
+        descend(4);
+        printf("unexpected\n");
+        return 1;
+    }
+    printf("jumped=%d frame=%d\n", value, buffer->Frame != 0);
+    return !(value == 17 && buffer->Frame != 0);
+}
+"#,
+    )
+    .unwrap();
+
+    success(&compile(&input, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"jumped=17 frame=1\r\n");
+}

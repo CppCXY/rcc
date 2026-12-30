@@ -56,6 +56,18 @@ impl Lowerer<'_> {
             }
             CppKind::Syntax(K::ReturnStat) => self.return_statement(node),
             CppKind::Syntax(K::GotoStat) => {
+                if direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::Star)) {
+                    let operand_node = single_child(node).ok_or_else(|| {
+                        self.error(node, "computed goto needs a target expression")
+                    })?;
+                    let operand = self.expression(&operand_node)?;
+                    let operand = self.rvalue(operand);
+                    if !self.program.types.is_pointer(self.ty_of(operand)) {
+                        return Err(self
+                            .error(&operand_node, "computed goto target must have pointer type"));
+                    }
+                    return Ok(self.add_stmt(StmtKind::ComputedGoto(operand), at));
+                }
                 let name = direct_tokens(node)
                     .find(|token| token.kind() == CppKind::Token(Tok::Identifier))
                     .map(|token| token.text().to_string())
@@ -77,6 +89,7 @@ impl Lowerer<'_> {
                 if state.labels.insert(name.clone(), at).is_some() {
                     return Err(self.error(node, format!("duplicate label {name}")));
                 }
+                self.label_id(&name);
                 Ok(self.add_stmt(StmtKind::Label(name), at))
             }
             _ => Err(self.error(node, format!("unsupported statement {:?}", node.kind()))),
@@ -490,6 +503,17 @@ impl Lowerer<'_> {
         let label = format!("__rcc_{prefix}_{}", self.label_counter);
         self.label_counter += 1;
         label
+    }
+
+    pub(super) fn label_id(&mut self, name: &str) -> u64 {
+        let state = self.current.as_mut().expect("label outside a function");
+        if let Some(id) = state.label_ids.get(name) {
+            return *id;
+        }
+        let id = state.next_label_id;
+        state.next_label_id += 1;
+        state.label_ids.insert(name.to_string(), id);
+        id
     }
 }
 
