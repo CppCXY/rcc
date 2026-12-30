@@ -278,3 +278,21 @@ cargo test --test driver compiles_real_cjson_parser_and_printer -- --nocapture
 对象测试。`tests/driver.rs` 以 Windows 为目标（用于链接并运行 MSVC 程序）；
 Linux 实机运行需要用户在 Linux 主机上实际链接后验证，系统头 fixture 与 Lua
 Linux 源文件测试是跨主机可运行的离线校验。
+
+## 开发与 CI
+
+提交前在本地运行与 CI 相同的检查：
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+GitHub Actions 包含两个工作流：
+
+- `.github/workflows/ci.yml`：检查格式，并在 Ubuntu 与 Windows x64 上运行严格
+  Clippy（`-D warnings`）和完整测试。
+- `.github/workflows/build.yml`：在手动触发或推送 `v*` tag 时，为 Windows x64
+  和 Linux x64 构建 release 二进制，并上传 `rcc-windows-x64` /
+  `rcc-linux-x64` artifact。
