@@ -79,18 +79,28 @@ def verify_source_version(source_dir: Path, version: str) -> None:
     print(f"using      zlib {version}")
 
 
+def configure_macros(platform: str) -> tuple[str, ...]:
+    """Return the definitions zlib's configure script would put in zconf.h."""
+    if platform == "linux":
+        # configure changes the HAVE_UNISTD_H placeholder in zconf.h when
+        # unistd.h exists. Linux needs it for lseek and SEEK_*, while the
+        # _WIN32 branch gets the equivalent declarations from io.h.
+        return ("HAVE_UNISTD_H=1",)
+    return ()
+
+
 def compile_source(
-    rcc: Path, source_dir: Path, source: Path, object_file: Path
+    rcc: Path,
+    source_dir: Path,
+    source: Path,
+    object_file: Path,
+    macros: tuple[str, ...],
 ) -> None:
-    command = [
-        str(rcc),
-        "-c",
-        "-I",
-        str(source_dir),
-        str(source),
-        "-o",
-        str(object_file),
-    ]
+    command = [str(rcc), "-c"]
+    command.extend(f"-D{macro}" for macro in macros)
+    command.extend(
+        ["-I", str(source_dir), str(source), "-o", str(object_file)]
+    )
     completed = lib.run_streamed(command)
     if completed.returncode != 0:
         raise RuntimeError(
@@ -124,6 +134,7 @@ def build_zlib(
         flush=True,
     )
     started = time.monotonic()
+    macros = configure_macros(platform)
     library_objects = []
     print(f"compiling  {len(LIBRARY_SOURCES)} zlib library sources", flush=True)
     for name in LIBRARY_SOURCES:
@@ -131,7 +142,7 @@ def build_zlib(
         if not source.is_file():
             raise RuntimeError(f"missing zlib source file: {source}")
         object_file = object_dir / f"{Path(name).stem}{object_suffix}"
-        compile_source(rcc, source_dir, source, object_file)
+        compile_source(rcc, source_dir, source, object_file, macros)
         library_objects.append(object_file)
 
     test_objects = {}
@@ -141,7 +152,7 @@ def build_zlib(
         if not source.is_file():
             raise RuntimeError(f"missing zlib test source file: {source}")
         object_file = test_object_dir / f"{name}{object_suffix}"
-        compile_source(rcc, source_dir, source, object_file)
+        compile_source(rcc, source_dir, source, object_file, macros)
         test_objects[name] = object_file
 
     executables = {}

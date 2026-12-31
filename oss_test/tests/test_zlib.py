@@ -48,6 +48,12 @@ class ZlibSuiteTests(unittest.TestCase):
         args = parser.parse_args([])
         self.assertEqual(args.zlib_version, zlib_run.DEFAULT_VERSION)
 
+    def test_configure_macros_enable_unistd_on_linux(self) -> None:
+        self.assertEqual(
+            zlib_run.configure_macros("linux"), ("HAVE_UNISTD_H=1",)
+        )
+        self.assertEqual(zlib_run.configure_macros("windows"), ())
+
 
 if __name__ == "__main__":
     unittest.main()

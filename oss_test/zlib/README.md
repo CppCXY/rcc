@@ -42,7 +42,12 @@ On Windows, use `py -3 oss_test/run.py zlib` or
    and extraction helpers live in [`oss_test/lib.py`](../lib.py).
 3. Compiles the 15 sources that make up zlib's static library to object files
    with rcc. It also compiles the upstream `test/example.c`,
-   `test/minigzip.c`, and `test/infcover.c` programs to object files.
+   `test/minigzip.c`, and `test/infcover.c` programs to object files. On Linux,
+   the harness passes `-DHAVE_UNISTD_H=1`, matching what zlib's `configure`
+   writes into `zconf.h` when `<unistd.h>` is present; this makes the POSIX
+   declarations used by `gzlib.c` (`lseek`, `SEEK_*`) visible. The Windows
+   `_WIN32` path uses `_lseeki64` from the UCRT headers and needs no extra
+   define.
 4. Links `example`, `minigzip`, and `infcover` from those objects using rcc.
 5. Runs the upstream test programs:
    - `example` exercises `compress`/`uncompress`, gzip file I/O, `deflate` and
