@@ -2400,6 +2400,96 @@ int main(void) {
 }
 
 #[test]
+fn supports_pragma_pack_layouts() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("packed.h"),
+        r#"#pragma once
+#pragma pack(push, HeaderPack, 1)
+struct HeaderPacked { char c; int i; };
+#pragma pack(pop, HeaderPack)
+"#,
+    )
+    .unwrap();
+    let source = directory.path().join("program.c");
+    std::fs::write(
+        &source,
+        r#"#include <stddef.h>
+#include "packed.h"
+
+#define MACRO_PACK 2
+
+struct Natural { char c; double d; };
+
+#pragma pack(push, Outer, 4)
+#pragma pack(push, Inner, 1)
+struct One { char c; int i; };
+#pragma pack(pop, Inner)
+struct Four { char c; double d; };
+#pragma pack(pop, Outer)
+
+#pragma pack(push, MacroPack, MACRO_PACK)
+struct MacroPacked { char c; long long l; };
+#pragma pack(pop, MacroPack)
+
+#pragma pack(push, 2)
+struct NumberPush { char c; long long l; };
+#pragma pack(pop)
+
+#pragma pack(push)
+#pragma pack(1)
+struct BarePush { char c; int i; };
+#pragma pack(pop)
+
+#pragma pack(2)
+struct DirectTwo { char c; int i; };
+#pragma pack()
+
+#pragma pack(1)
+struct AlignedField { char c; _Alignas(8) int i; };
+#pragma pack()
+
+struct Restored { char c; double d; };
+
+int main(void) {
+    if (sizeof(struct HeaderPacked) != 5 || _Alignof(struct HeaderPacked) != 1)
+        return 1;
+    if (offsetof(struct HeaderPacked, i) != 1)
+        return 2;
+    if (sizeof(struct One) != 5 || _Alignof(struct One) != 1)
+        return 3;
+    if (sizeof(struct Four) != 12 || _Alignof(struct Four) != 4 ||
+        offsetof(struct Four, d) != 4)
+        return 4;
+    if (sizeof(struct Natural) != 16 || _Alignof(struct Natural) != 8)
+        return 5;
+    if (sizeof(struct MacroPacked) != 10 || _Alignof(struct MacroPacked) != 2 ||
+        offsetof(struct MacroPacked, l) != 2)
+        return 6;
+    if (sizeof(struct NumberPush) != 10 || _Alignof(struct NumberPush) != 2)
+        return 7;
+    if (sizeof(struct BarePush) != 5 || _Alignof(struct BarePush) != 1)
+        return 8;
+    if (sizeof(struct DirectTwo) != 6 || _Alignof(struct DirectTwo) != 2)
+        return 9;
+    if (sizeof(struct AlignedField) != 16 ||
+        _Alignof(struct AlignedField) != 8 ||
+        offsetof(struct AlignedField, i) != 8)
+        return 10;
+    if (sizeof(struct Restored) != 16 || _Alignof(struct Restored) != 8)
+        return 11;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let executable = directory.path().join("program.exe");
+    success(&compile(&source, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
 fn rejects_invalid_uses_of_the_added_syntax() {
     for (source, expected) in [
         (

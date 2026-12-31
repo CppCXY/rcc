@@ -116,6 +116,9 @@ pub struct Frontend {
     standard: CStandard,
     files: Vec<FileInfo>,
     spans: Vec<UnitSpan>,
+    /// Packing alignment in effect at each cooked-text offset, recorded when
+    /// an active `#pragma pack` changes it.
+    pack_regions: Vec<(usize, Option<usize>)>,
 }
 
 impl Frontend {
@@ -131,6 +134,16 @@ impl Frontend {
 
     pub(crate) fn standard(&self) -> CStandard {
         self.standard
+    }
+
+    /// Maximum member alignment from `#pragma pack` at a cooked-text offset.
+    pub fn pack_at(&self, offset: usize) -> Option<usize> {
+        let index = self
+            .pack_regions
+            .partition_point(|(start, _)| *start <= offset);
+        index
+            .checked_sub(1)
+            .and_then(|index| self.pack_regions[index].1)
     }
 }
 
@@ -247,6 +260,9 @@ pub fn parse_with_options(
         system_paths: system_only_paths,
         state,
         compiler,
+        pack: None,
+        pack_stack: Vec::new(),
+        pack_regions: Vec::new(),
         files: Vec::new(),
         file_ids: HashMap::new(),
         sources: HashMap::new(),
@@ -346,6 +362,7 @@ pub fn parse_with_options(
         standard: options.standard,
         files: preprocessor.files,
         spans: preprocessor.spans,
+        pack_regions: preprocessor.pack_regions,
     })
 }
 
@@ -410,10 +427,122 @@ impl MacroValues for EvalMacros<'_> {
     }
 }
 
+enum PackPragma {
+    Set(Option<usize>),
+    Push {
+        label: Option<String>,
+        alignment: Option<usize>,
+    },
+    Pop {
+        label: Option<String>,
+        alignment: Option<usize>,
+    },
+}
+
+fn parse_pack_pragma(spelling: &str) -> Option<PackPragma> {
+    let inner = spelling.strip_prefix("pack(")?.strip_suffix(')')?;
+    if inner.is_empty() {
+        return Some(PackPragma::Set(None));
+    }
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    match parts[0].to_ascii_lowercase().as_str() {
+        "push" => parse_pack_push(&parts[1..]),
+        "pop" => parse_pack_pop(&parts[1..]),
+        "show" => None,
+        _ if parts.len() == 1 => {
+            if is_pack_number(parts[0]) {
+                parse_pack_alignment(parts[0]).map(|value| PackPragma::Set(Some(value)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_pack_push(parts: &[&str]) -> Option<PackPragma> {
+    match parts {
+        [] => Some(PackPragma::Push {
+            label: None,
+            alignment: None,
+        }),
+        [single] => {
+            if is_pack_number(single) {
+                let alignment = parse_pack_alignment(single)?;
+                Some(PackPragma::Push {
+                    label: None,
+                    alignment: Some(alignment),
+                })
+            } else {
+                Some(PackPragma::Push {
+                    label: Some((*single).to_string()),
+                    alignment: None,
+                })
+            }
+        }
+        [label, number] if !is_pack_number(label) => {
+            let alignment = parse_pack_alignment(number)?;
+            Some(PackPragma::Push {
+                label: Some((*label).to_string()),
+                alignment: Some(alignment),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_pack_pop(parts: &[&str]) -> Option<PackPragma> {
+    match parts {
+        [] => Some(PackPragma::Pop {
+            label: None,
+            alignment: None,
+        }),
+        [single] => {
+            if is_pack_number(single) {
+                let alignment = parse_pack_alignment(single)?;
+                Some(PackPragma::Pop {
+                    label: None,
+                    alignment: Some(alignment),
+                })
+            } else {
+                Some(PackPragma::Pop {
+                    label: Some((*single).to_string()),
+                    alignment: None,
+                })
+            }
+        }
+        [label, number] if !is_pack_number(label) => {
+            let alignment = parse_pack_alignment(number)?;
+            Some(PackPragma::Pop {
+                label: Some((*label).to_string()),
+                alignment: Some(alignment),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_pack_number(text: &str) -> bool {
+    cpp_toolchain::condition::parse_integer(text).is_some()
+}
+
+fn parse_pack_alignment(text: &str) -> Option<usize> {
+    let value = usize::try_from(cpp_toolchain::condition::parse_integer(text)?).ok()?;
+    matches!(value, 1 | 2 | 4 | 8 | 16).then_some(value)
+}
+
 struct IfFrame {
     parent_active: bool,
     any_taken: bool,
     active: bool,
+}
+
+struct PackFrame {
+    label: Option<String>,
+    previous: Option<usize>,
 }
 
 struct Preprocessor<'a> {
@@ -421,6 +550,9 @@ struct Preprocessor<'a> {
     system_paths: Vec<PathBuf>,
     state: CookingState,
     compiler: &'a dyn CompilerEnvironment,
+    pack: Option<usize>,
+    pack_stack: Vec<PackFrame>,
+    pack_regions: Vec<(usize, Option<usize>)>,
     files: Vec<FileInfo>,
     file_ids: HashMap<String, u32>,
     sources: HashMap<PathBuf, String>,
@@ -439,6 +571,70 @@ impl Preprocessor<'_> {
             let directory = path_key(directory);
             key == directory || key.starts_with(&format!("{directory}\\"))
         })
+    }
+
+    fn apply_pack_pragma(&mut self, tokens: &[cpp_toolchain::Token], directory: &Path) {
+        if tokens.len() <= 1 {
+            return;
+        }
+        let evaluator = EvalMacros {
+            table: &self.state.macros,
+            compiler: self.compiler,
+            search: &self.search,
+            directory,
+        };
+        let expanded = cpp_toolchain::expand(&tokens[1..], &evaluator);
+        let mut spelling = String::from("pack");
+        for token in &expanded.tokens {
+            if !is_trivia(token.kind()) {
+                spelling.push_str(token.text());
+            }
+        }
+        let Some(command) = parse_pack_pragma(&spelling) else {
+            return;
+        };
+        self.apply_pack_command(command);
+    }
+
+    fn apply_pack_command(&mut self, command: PackPragma) {
+        match command {
+            PackPragma::Set(pack) => self.set_pack(pack),
+            PackPragma::Push { label, alignment } => {
+                let previous = self.pack;
+                self.pack_stack.push(PackFrame { label, previous });
+                if let Some(alignment) = alignment {
+                    self.set_pack(Some(alignment));
+                }
+            }
+            PackPragma::Pop { label, alignment } => {
+                if let Some(label) = label {
+                    if let Some(index) = self
+                        .pack_stack
+                        .iter()
+                        .rposition(|frame| frame.label.as_deref() == Some(label.as_str()))
+                    {
+                        let previous = self.pack_stack[index].previous;
+                        self.pack_stack.truncate(index);
+                        self.set_pack(previous);
+                    }
+                } else if let Some(frame) = self.pack_stack.pop() {
+                    self.set_pack(frame.previous);
+                } else {
+                    self.set_pack(None);
+                }
+                if let Some(alignment) = alignment {
+                    self.set_pack(Some(alignment));
+                }
+            }
+        }
+    }
+
+    fn set_pack(&mut self, pack: Option<usize>) {
+        if self.pack == pack {
+            return;
+        }
+        self.pack = pack;
+        self.pack_regions.push((self.text.len(), pack));
     }
 
     fn intern_file(&mut self, path: &Path, is_system: bool) -> u32 {
@@ -591,6 +787,8 @@ impl Preprocessor<'_> {
                             .collect();
                         if significant.as_slice() == ["once"] {
                             self.once_files.insert(path.to_path_buf());
+                        } else if tokens.first().is_some_and(|token| token.text() == "pack") {
+                            self.apply_pack_pragma(tokens, &directory);
                         }
                     }
                 }

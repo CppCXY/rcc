@@ -214,8 +214,22 @@ impl TypeTable {
     /// Compute member offsets and the aggregate size after all fields have been
     /// parsed. Fields use interned type IDs, so no recursive type is materialized.
     pub fn finish_record(&mut self, id: RecordId) -> Result<(), String> {
+        self.finish_record_with_pack(id, None)
+    }
+
+    /// Layout a record with an optional maximum member alignment from
+    /// `#pragma pack`. Explicit field alignment still takes precedence, while
+    /// natural alignment is capped for every member.
+    pub fn finish_record_with_pack(
+        &mut self,
+        id: RecordId,
+        pack: Option<usize>,
+    ) -> Result<(), String> {
         let fields = self.records[id].fields.clone();
         let is_union = self.records[id].is_union;
+        let effective_align = |natural: usize, declared: usize| {
+            pack.map_or(natural, |pack| natural.min(pack)).max(declared)
+        };
         if is_union {
             let mut size = 0usize;
             let mut align = self.records[id].align;
@@ -224,7 +238,7 @@ impl TypeTable {
                 if declared_align != 0 && !declared_align.is_power_of_two() {
                     return Err("field alignment must be a power of two".into());
                 }
-                let field_align = self.align_of(field.ty).max(declared_align);
+                let field_align = effective_align(self.align_of(field.ty), declared_align);
                 let field_size = self.size_of(field.ty).ok_or_else(|| {
                     format!(
                         "field {} has an incomplete or non-object type",
@@ -278,7 +292,7 @@ impl TypeTable {
                     if declared_align != 0 && !declared_align.is_power_of_two() {
                         return Err("field alignment must be a power of two".into());
                     }
-                    let field_align = self.align_of(field.ty).max(declared_align);
+                    let field_align = effective_align(self.align_of(field.ty), declared_align);
                     let field_align_bits = field_align.saturating_mul(8);
                     align = align.max(field_align);
                     if bit_field.width == 0 {
@@ -331,7 +345,7 @@ impl TypeTable {
                     if declared_align != 0 && !declared_align.is_power_of_two() {
                         return Err("field alignment must be a power of two".into());
                     }
-                    let field_align = self.align_of(field.ty).max(declared_align);
+                    let field_align = effective_align(self.align_of(field.ty), declared_align);
                     let field_align_bits = field_align.saturating_mul(8);
                     let field_size = match self.kind(field.ty) {
                         TypeKind::Array(element, None) => {

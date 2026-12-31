@@ -15,6 +15,9 @@ or behave differently from GCC and Clang.
   bit-fields share a storage unit of their declared integer type, reads apply
   the bit mask and signedness of the field, and writes update the containing
   unit without disturbing neighboring fields.
+- `#pragma pack` supports packing values 1, 2, 4, 8, and 16, `push`/`pop` with
+  optional stack labels, and macro-expanded arguments. Packing caps natural
+  member alignment; explicit `_Alignas` field alignment remains in effect.
 - Automatic variable-length arrays with runtime bounds, runtime `sizeof`, and
   full subscript chains, including multidimensional arrays. Array parameters
   using the `int values[n]` spelling decay to pointers.
@@ -140,9 +143,7 @@ The following limits apply to the current implementation:
   distinct `char8_t` type.
 - **Declarations and layout:** `_Alignas` supports alignments up to 16 bytes and
   rejects weaker-than-natural alignments, VLAs, bit-fields, functions,
-  typedefs, and parameters. `#pragma pack` is ignored; layout uses natural
-  alignment, `_Alignas` field alignment, and record-level `__declspec(align)`
-  alignment. System-header `inline`/`__inline` function definitions are
+  typedefs, and parameters. System-header `inline`/`__inline` function definitions are
   skipped, so calls to them may fail as undeclared or at link time.
 - **Diagnostics:** rcc does not implement all C semantic diagnostics, including
   every undefined-behavior check or complete prototype-compatibility check. It

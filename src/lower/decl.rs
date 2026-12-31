@@ -1002,9 +1002,10 @@ impl Lowerer<'_> {
             let record_align = &mut self.program.types.records[id].align;
             *record_align = (*record_align).max(alignment);
         }
+        let pack = self.frontend.pack_at(offset(node));
         self.program
             .types
-            .finish_record(id)
+            .finish_record_with_pack(id, pack)
             .map_err(|message| self.error(node, message))?;
         Ok(self.program.types.record_type(id, is_union))
     }
