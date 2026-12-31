@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cpp_parser::{
     CppParser, CppSyntaxTree, CppTokenData, CppTokenKind, Dialect, LexerConfig, ParserConfig,
-    SymbolTable, features, lex,
+    features, lex,
 };
 use cpp_toolchain::guards::Guard as IncludeGuard;
 use cpp_toolchain::{
@@ -75,34 +75,6 @@ impl CStandard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::CStandard;
-
-    #[test]
-    fn parses_iso_and_gnu_standard_spellings() {
-        for (spelling, expected) in [
-            ("c89", CStandard::C89),
-            ("gnu89", CStandard::C89),
-            ("gnu90", CStandard::C89),
-            ("c99", CStandard::C99),
-            ("gnu99", CStandard::C99),
-            ("c11", CStandard::C11),
-            ("gnu11", CStandard::C11),
-            ("c17", CStandard::C17),
-            ("gnu17", CStandard::C17),
-            ("gnu18", CStandard::C17),
-            ("c23", CStandard::C23),
-            ("gnu2x", CStandard::C23),
-            ("iso9899:2011", CStandard::C11),
-        ] {
-            assert_eq!(CStandard::parse(spelling), Some(expected), "{spelling}");
-        }
-        assert_eq!(CStandard::parse("gnu"), None);
-        assert_eq!(CStandard::parse("c++17"), None);
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum MacroOp {
     Define(String),
@@ -162,24 +134,9 @@ impl Frontend {
     /// original unit. Callers preserve source offsets in the synthetic text so
     /// diagnostics continue to point at the original file.
     pub(crate) fn parse_synthetic(&self, text: &str) -> CppSyntaxTree {
-        self.parse_synthetic_with_symbols(text, None)
-    }
-
-    /// Parse a synthetic fragment with optional knowledge about the names in
-    /// scope. The parser uses that table to reject declarations whose leading
-    /// name is already known to be a function or an object, and to recognize
-    /// typedef names in casts and `sizeof`.
-    pub(crate) fn parse_synthetic_with_symbols(
-        &self,
-        text: &str,
-        symbols: Option<&dyn SymbolTable>,
-    ) -> CppSyntaxTree {
-        let mut parser_config = ParserConfig::default()
+        let parser_config = ParserConfig::default()
             .with_language(features::LanguageConfig::new().with_standard(self.standard.features()))
             .with_dialect(Dialect::Gnu);
-        if let Some(symbols) = symbols {
-            parser_config = parser_config.with_symbol_table(symbols);
-        }
         CppParser::parse(text, parser_config)
     }
 
@@ -1123,4 +1080,32 @@ fn diagnostic(files: &[FileInfo], spans: &[UnitSpan], offset: usize, message: &s
         "{}: {message}",
         location(&file.path, &source, span.written_start)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CStandard;
+
+    #[test]
+    fn parses_iso_and_gnu_standard_spellings() {
+        for (spelling, expected) in [
+            ("c89", CStandard::C89),
+            ("gnu89", CStandard::C89),
+            ("gnu90", CStandard::C89),
+            ("c99", CStandard::C99),
+            ("gnu99", CStandard::C99),
+            ("c11", CStandard::C11),
+            ("gnu11", CStandard::C11),
+            ("c17", CStandard::C17),
+            ("gnu17", CStandard::C17),
+            ("gnu18", CStandard::C17),
+            ("c23", CStandard::C23),
+            ("gnu2x", CStandard::C23),
+            ("iso9899:2011", CStandard::C11),
+        ] {
+            assert_eq!(CStandard::parse(spelling), Some(expected), "{spelling}");
+        }
+        assert_eq!(CStandard::parse("gnu"), None);
+        assert_eq!(CStandard::parse("c++17"), None);
+    }
 }
