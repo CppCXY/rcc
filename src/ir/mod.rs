@@ -222,6 +222,20 @@ pub enum BinaryOp {
     LogicalOr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicBuiltinOp {
+    Load,
+    Store,
+    Exchange,
+    CompareExchange,
+    FetchAdd,
+    FetchSub,
+    FetchAnd,
+    FetchOr,
+    FetchXor,
+    FetchNand,
+}
+
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: ExprKind,
@@ -282,6 +296,17 @@ pub enum ExprKind {
         target: ExprId,
         delta: i32,
         prefix: bool,
+    },
+    /// An operation on an atomic object reached through a pointer. The result
+    /// type is the expression's `ty`; `value_ty` is the scalar object type at
+    /// the pointer. Compare-exchange also receives a pointer to the expected
+    /// value and updates it on failure.
+    Atomic {
+        op: AtomicBuiltinOp,
+        value_ty: TypeId,
+        pointer: ExprId,
+        value: Option<ExprId>,
+        expected: Option<ExprId>,
     },
     /// Initialize a va_list object from the current variadic function frame.
     /// `list` is the address of the va_list object.

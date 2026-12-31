@@ -25,7 +25,12 @@ pub(super) fn node_identifier(node: &CppSyntaxNode) -> Option<String> {
 pub(super) fn builtin_callee_name(node: &CppSyntaxNode) -> Option<String> {
     match node.kind() {
         CppKind::Syntax(cpp_parser::CppSyntaxKind::IdentifierExpr) => {
-            identifier(node).filter(|name| name.starts_with("__builtin_"))
+            identifier(node).filter(|name| {
+                name.starts_with("__builtin_")
+                    || name.starts_with("__c11_atomic_")
+                    || name.starts_with("__atomic_")
+                    || name.starts_with("__sync_")
+            })
         }
         CppKind::Syntax(cpp_parser::CppSyntaxKind::ParenExpr) => {
             let inner = single_child(node)?;

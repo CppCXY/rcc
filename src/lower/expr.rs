@@ -16,7 +16,7 @@ use super::{
     offset, single_child,
 };
 use crate::ir::types::{TypeId, TypeKind};
-use crate::ir::{BinaryOp, ExprId, ExprKind, UnaryOp};
+use crate::ir::{AtomicBuiltinOp, BinaryOp, ExprId, ExprKind, UnaryOp};
 
 impl Lowerer<'_> {
     pub(super) fn condition_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
@@ -1749,7 +1749,277 @@ impl Lowerer<'_> {
             "__builtin_offsetof" => return self.offsetof_builtin(arguments, node),
             _ => {}
         }
+        if name.starts_with("__c11_atomic_")
+            || name.starts_with("__atomic_")
+            || name.starts_with("__sync_")
+        {
+            return self.atomic_builtin_call(name, arguments, node);
+        }
         Err(self.error(node, format!("unsupported compiler builtin {name}")))
+    }
+
+    fn atomic_builtin_call(
+        &mut self,
+        name: &str,
+        arguments: &[CppSyntaxNode],
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let at = offset(node);
+        match name {
+            "__c11_atomic_init" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let value = self.atomic_value(&arguments[1], value_ty, name)?;
+                let store = self.atomic_node(
+                    AtomicBuiltinOp::Store,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                );
+                Ok(self.atomic_void(store, at))
+            }
+            "__c11_atomic_load" | "__atomic_load_n" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                self.atomic_order(&arguments[1], name)?;
+                Ok(self.atomic_node(AtomicBuiltinOp::Load, value_ty, pointer, None, None, at))
+            }
+            "__c11_atomic_store" | "__atomic_store_n" => {
+                self.atomic_arity(name, arguments, 3, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let value = self.atomic_value(&arguments[1], value_ty, name)?;
+                self.atomic_order(&arguments[2], name)?;
+                let store = self.atomic_node(
+                    AtomicBuiltinOp::Store,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                );
+                Ok(self.atomic_void(store, at))
+            }
+            "__c11_atomic_exchange" | "__atomic_exchange_n" => {
+                self.atomic_arity(name, arguments, 3, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let value = self.atomic_value(&arguments[1], value_ty, name)?;
+                self.atomic_order(&arguments[2], name)?;
+                Ok(self.atomic_node(
+                    AtomicBuiltinOp::Exchange,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                ))
+            }
+            "__c11_atomic_compare_exchange_strong"
+            | "__c11_atomic_compare_exchange_weak"
+            | "__atomic_compare_exchange_n" => {
+                let c11 = name.starts_with("__c11_atomic_");
+                self.atomic_arity(name, arguments, if c11 { 5 } else { 6 }, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let expected = self.atomic_expected_pointer(&arguments[1], value_ty, name)?;
+                let desired = self.atomic_value(&arguments[2], value_ty, name)?;
+                if c11 {
+                    self.atomic_order(&arguments[3], name)?;
+                    self.atomic_order(&arguments[4], name)?;
+                } else {
+                    self.atomic_order(&arguments[4], name)?;
+                    self.atomic_order(&arguments[5], name)?;
+                }
+                Ok(self.atomic_node(
+                    AtomicBuiltinOp::CompareExchange,
+                    value_ty,
+                    pointer,
+                    Some(desired),
+                    Some(expected),
+                    at,
+                ))
+            }
+            _ if name.starts_with("__c11_atomic_fetch_")
+                || name.starts_with("__atomic_fetch_")
+                || name.starts_with("__sync_fetch_and_") =>
+            {
+                let (op, arity, has_order) = if let Some(suffix) = name
+                    .strip_prefix("__c11_atomic_fetch_")
+                    .or_else(|| name.strip_prefix("__atomic_fetch_"))
+                {
+                    (
+                        atomic_fetch_op(suffix).ok_or_else(|| {
+                            self.error(node, format!("unsupported compiler builtin {name}"))
+                        })?,
+                        3,
+                        true,
+                    )
+                } else {
+                    let suffix = name
+                        .strip_prefix("__sync_fetch_and_")
+                        .expect("the prefix was checked above");
+                    (
+                        atomic_fetch_op(suffix).ok_or_else(|| {
+                            self.error(node, format!("unsupported compiler builtin {name}"))
+                        })?,
+                        2,
+                        false,
+                    )
+                };
+                self.atomic_arity(name, arguments, arity, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let operand = self.atomic_fetch_operand(&arguments[1], value_ty, name)?;
+                if has_order {
+                    self.atomic_order(&arguments[2], name)?;
+                }
+                Ok(self.atomic_node(op, value_ty, pointer, Some(operand), None, at))
+            }
+            _ => Err(self.error(node, format!("unsupported compiler builtin {name}"))),
+        }
+    }
+
+    fn atomic_arity(
+        &self,
+        name: &str,
+        arguments: &[CppSyntaxNode],
+        expected: usize,
+        node: &CppSyntaxNode,
+    ) -> Result<(), String> {
+        if arguments.len() != expected {
+            return Err(self.error(
+                node,
+                format!(
+                    "{name} expects {expected} arguments, got {}",
+                    arguments.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn atomic_pointer_type(
+        &mut self,
+        argument: &CppSyntaxNode,
+        name: &str,
+    ) -> Result<(ExprId, TypeId), String> {
+        let pointer = self.expression(argument)?;
+        let pointer = self.rvalue(pointer);
+        let pointer_ty = self.ty_of(pointer);
+        let Some(pointee) = self.program.types.pointee(pointer_ty) else {
+            return Err(self.error(argument, format!("{name} expects a pointer argument")));
+        };
+        let value_ty = self.program.types.without_qualifiers(pointee);
+        if matches!(self.program.types.kind(value_ty), TypeKind::LongDouble)
+            || !(self.program.types.is_integer(value_ty)
+                || self.program.types.is_float(value_ty)
+                || self.program.types.is_pointer(value_ty))
+        {
+            return Err(self.error(
+                argument,
+                format!(
+                    "{name} requires a pointer to an integer, floating-point, or pointer object"
+                ),
+            ));
+        }
+        Ok((pointer, value_ty))
+    }
+
+    fn atomic_expected_pointer(
+        &mut self,
+        argument: &CppSyntaxNode,
+        value_ty: TypeId,
+        name: &str,
+    ) -> Result<ExprId, String> {
+        let pointer = self.expression(argument)?;
+        let pointer = self.rvalue(pointer);
+        let pointer_ty = self.ty_of(pointer);
+        let Some(pointee) = self.program.types.pointee(pointer_ty) else {
+            return Err(self.error(
+                argument,
+                format!("{name} expects an expected-value pointer"),
+            ));
+        };
+        let pointee = self.program.types.without_qualifiers(pointee);
+        if !self.program.types.same_unqualified(pointee, value_ty) {
+            return Err(self.error(
+                argument,
+                format!("{name} expected pointer has the wrong value type"),
+            ));
+        }
+        Ok(pointer)
+    }
+
+    fn atomic_value(
+        &mut self,
+        argument: &CppSyntaxNode,
+        value_ty: TypeId,
+        _name: &str,
+    ) -> Result<ExprId, String> {
+        let value = self.expression(argument)?;
+        let value = self.rvalue(value);
+        self.convert_assignment(value, value_ty, argument)
+    }
+
+    fn atomic_fetch_operand(
+        &mut self,
+        argument: &CppSyntaxNode,
+        value_ty: TypeId,
+        name: &str,
+    ) -> Result<ExprId, String> {
+        if !self.program.types.is_integer(value_ty)
+            || matches!(self.program.types.kind(value_ty), TypeKind::Bool)
+        {
+            return Err(self.error(
+                argument,
+                format!("{name} requires an integer object other than _Bool"),
+            ));
+        }
+        self.atomic_value(argument, value_ty, name)
+    }
+
+    fn atomic_order(&mut self, argument: &CppSyntaxNode, name: &str) -> Result<(), String> {
+        let order = self.expression(argument)?;
+        let order = self.rvalue(order);
+        let order = self.const_int(order)?;
+        if !(0..=5).contains(&order) {
+            return Err(self.error(
+                argument,
+                format!("{name} memory order must be an integer from 0 through 5"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn atomic_node(
+        &mut self,
+        op: AtomicBuiltinOp,
+        value_ty: TypeId,
+        pointer: ExprId,
+        value: Option<ExprId>,
+        expected: Option<ExprId>,
+        at: usize,
+    ) -> ExprId {
+        let ty = if matches!(op, AtomicBuiltinOp::CompareExchange) {
+            self.program.types.primitive(TypeKind::Bool)
+        } else {
+            value_ty
+        };
+        self.add_expr(
+            ExprKind::Atomic {
+                op,
+                value_ty,
+                pointer,
+                value,
+                expected,
+            },
+            ty,
+            at,
+        )
+    }
+
+    fn atomic_void(&mut self, expression: ExprId, at: usize) -> ExprId {
+        let void_ty = self.program.types.void();
+        self.cast(expression, void_ty, at)
     }
 
     fn offsetof_builtin(
@@ -2227,6 +2497,18 @@ impl Lowerer<'_> {
                 | ExprKind::Index { .. }
         )
     }
+}
+
+fn atomic_fetch_op(suffix: &str) -> Option<AtomicBuiltinOp> {
+    Some(match suffix {
+        "add" => AtomicBuiltinOp::FetchAdd,
+        "sub" => AtomicBuiltinOp::FetchSub,
+        "and" => AtomicBuiltinOp::FetchAnd,
+        "or" => AtomicBuiltinOp::FetchOr,
+        "xor" => AtomicBuiltinOp::FetchXor,
+        "nand" => AtomicBuiltinOp::FetchNand,
+        _ => return None,
+    })
 }
 
 fn find_syntax_node(node: CppSyntaxNode, kind: K) -> Option<CppSyntaxNode> {

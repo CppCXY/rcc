@@ -104,8 +104,16 @@ are propagated through objects, pointers, members, and memory accesses.
   objects support arithmetic compound assignments and increment/decrement, and
   `_Atomic _Bool` supports increment/decrement and compound assignment. Atomic
   aggregates, atomic bit-fields, and atomic `long double` are rejected with an
-  explicit diagnostic. GCC `__atomic_*`/`__sync_*` builtins and the library
-  wrappers in `stdatomic.h` are not implemented.
+  explicit diagnostic. Atomic builtins used by the Windows C11 `stdatomic.h`
+  wrappers are supported for `__c11_atomic_init`, load, store, exchange,
+  weak/strong compare-exchange, and the fetch operations. The scalar GCC forms
+  `__atomic_load_n`, `__atomic_store_n`, `__atomic_exchange_n`,
+  `__atomic_compare_exchange_n`, `__atomic_fetch_*`, and the legacy
+  `__sync_fetch_and_*` operations are also supported. Memory-order arguments are
+  validated but every operation uses sequentially consistent access. Generic GCC
+  forms that pass value and result pointers, atomic fences, lock-free queries,
+  `__sync_*` compare-exchange operations, and the GNU statement-expression
+  wrappers in GCC's `stdatomic.h` are not implemented.
 - `_Thread_local` objects use the target TLS model on Windows and Linux.
 - `_Alignas` is applied to globals, automatic locals, and record fields. It
   accepts an integer constant expression or a type name, and supports

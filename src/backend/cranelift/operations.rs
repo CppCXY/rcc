@@ -767,6 +767,138 @@ impl Emitter<'_, '_> {
             .atomic_rmw(ir_ty, flags, op, address, input))
     }
 
+    pub(super) fn eval_atomic_builtin(
+        &mut self,
+        op: hir::AtomicBuiltinOp,
+        value_ty: TypeId,
+        pointer: ExprId,
+        value: Option<ExprId>,
+        expected: Option<ExprId>,
+        at: usize,
+    ) -> Result<Value, String> {
+        let address = self.eval_scalar(pointer)?;
+        let flags = self.mem_flags;
+        match op {
+            hir::AtomicBuiltinOp::Load => self.load_atomic(address, 0, value_ty, flags),
+            hir::AtomicBuiltinOp::Store => {
+                let value = value
+                    .ok_or_else(|| self.frontend.error(at, "atomic store is missing a value"))?;
+                let value = self.eval_scalar(value)?;
+                self.store_atomic(address, 0, value_ty, value, flags)?;
+                Ok(value)
+            }
+            hir::AtomicBuiltinOp::Exchange => {
+                let value = value.ok_or_else(|| {
+                    self.frontend
+                        .error(at, "atomic exchange is missing a value")
+                })?;
+                let desired = self.eval_scalar(value)?;
+                let (old, _) = self.atomic_cas_update(address, value_ty, |_, _| Ok(desired))?;
+                Ok(old)
+            }
+            hir::AtomicBuiltinOp::CompareExchange => {
+                self.eval_atomic_compare_exchange(address, value_ty, value, expected, at)
+            }
+            hir::AtomicBuiltinOp::FetchAdd
+            | hir::AtomicBuiltinOp::FetchSub
+            | hir::AtomicBuiltinOp::FetchAnd
+            | hir::AtomicBuiltinOp::FetchOr
+            | hir::AtomicBuiltinOp::FetchXor
+            | hir::AtomicBuiltinOp::FetchNand => {
+                if !self.program.types.is_integer(value_ty)
+                    || matches!(self.program.types.kind(value_ty), TypeKind::Bool)
+                {
+                    return Err(self
+                        .frontend
+                        .error(at, "atomic fetch operations require an integer object"));
+                }
+                let value = value.ok_or_else(|| {
+                    self.frontend
+                        .error(at, "atomic fetch is missing an operand")
+                })?;
+                let operand = self.eval_scalar(value)?;
+                let rmw_op = match op {
+                    hir::AtomicBuiltinOp::FetchAdd => ir::AtomicRmwOp::Add,
+                    hir::AtomicBuiltinOp::FetchSub => ir::AtomicRmwOp::Sub,
+                    hir::AtomicBuiltinOp::FetchAnd => ir::AtomicRmwOp::And,
+                    hir::AtomicBuiltinOp::FetchOr => ir::AtomicRmwOp::Or,
+                    hir::AtomicBuiltinOp::FetchXor => ir::AtomicRmwOp::Xor,
+                    hir::AtomicBuiltinOp::FetchNand => ir::AtomicRmwOp::Nand,
+                    _ => unreachable!(),
+                };
+                let ir_ty = self.ir_type(value_ty)?;
+                Ok(self
+                    .builder
+                    .ins()
+                    .atomic_rmw(ir_ty, flags, rmw_op, address, operand))
+            }
+        }
+    }
+
+    fn eval_atomic_compare_exchange(
+        &mut self,
+        address: Value,
+        value_ty: TypeId,
+        value: Option<ExprId>,
+        expected: Option<ExprId>,
+        at: usize,
+    ) -> Result<Value, String> {
+        let desired = value.ok_or_else(|| {
+            self.frontend
+                .error(at, "atomic compare-exchange is missing a desired value")
+        })?;
+        let expected_pointer = expected.ok_or_else(|| {
+            self.frontend
+                .error(at, "atomic compare-exchange is missing expected storage")
+        })?;
+        let desired = self.eval_scalar(desired)?;
+        let expected_address = self.eval_scalar(expected_pointer)?;
+        let flags = self.mem_flags;
+        let ir_ty = self.ir_type(value_ty)?;
+        let storage_ty = self.atomic_storage_type(ir_ty)?;
+        let expected_value = self.load_at(expected_address, 0, value_ty)?;
+        let expected_bits = if storage_ty == ir_ty {
+            expected_value
+        } else {
+            self.builder
+                .ins()
+                .bitcast(storage_ty, flags, expected_value)
+        };
+        let desired_bits = if storage_ty == ir_ty {
+            desired
+        } else {
+            self.builder.ins().bitcast(storage_ty, flags, desired)
+        };
+        let observed = self
+            .builder
+            .ins()
+            .atomic_cas(flags, address, expected_bits, desired_bits);
+        let success = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, observed, expected_bits);
+        let failed = self.new_block();
+        let done = self.new_block();
+        let result = self.builder.append_block_param(done, types::I8);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder
+            .ins()
+            .brif(success, done, &[BlockArg::from(one)], failed, &[]);
+        self.terminated = true;
+        self.switch_to(failed);
+        let observed_value = if storage_ty == ir_ty {
+            observed
+        } else {
+            self.builder.ins().bitcast(ir_ty, flags, observed)
+        };
+        self.store_at(expected_address, 0, value_ty, observed_value)?;
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().jump(done, &[BlockArg::from(zero)]);
+        self.terminated = true;
+        self.switch_to(done);
+        Ok(result)
+    }
+
     /// Apply a read-modify-write operation through an atomic compare-exchange
     /// loop. Unlike `atomic_rmw`, this also supports floating-point bit
     /// patterns, Boolean values, and operations without a native atomic RMW

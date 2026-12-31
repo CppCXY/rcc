@@ -335,6 +335,20 @@ impl<'a> Scan<'a> {
                     self.expression(expression);
                 }
             }
+            ExprKind::Atomic {
+                pointer,
+                value,
+                expected,
+                ..
+            } => {
+                self.expression(pointer);
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+                if let Some(expected) = expected {
+                    self.expression(expected);
+                }
+            }
             ExprKind::VaStart { .. }
             | ExprKind::VaArg { .. }
             | ExprKind::VaEnd { .. }
@@ -776,6 +790,38 @@ impl Inliner<'_> {
                     )
                 }
             }
+            ExprKind::Atomic {
+                op,
+                value_ty,
+                pointer,
+                value,
+                expected,
+            } => {
+                let new_pointer = self.rewrite_expression(pointer, prefix)?;
+                let new_value = match value {
+                    Some(value) => Some(self.rewrite_expression(value, prefix)?),
+                    None => None,
+                };
+                let new_expected = match expected {
+                    Some(expected) => Some(self.rewrite_expression(expected, prefix)?),
+                    None => None,
+                };
+                if new_pointer == pointer && new_value == value && new_expected == expected {
+                    Ok(id)
+                } else {
+                    self.push_expr(
+                        ExprKind::Atomic {
+                            op,
+                            value_ty,
+                            pointer: new_pointer,
+                            value: new_value,
+                            expected: new_expected,
+                        },
+                        ty,
+                        offset,
+                    )
+                }
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Local(_)
@@ -1076,6 +1122,25 @@ impl Inliner<'_> {
                 target: self.clone_expression(context, target)?,
                 delta,
                 prefix,
+            },
+            ExprKind::Atomic {
+                op,
+                value_ty,
+                pointer,
+                value,
+                expected,
+            } => ExprKind::Atomic {
+                op,
+                value_ty,
+                pointer: self.clone_expression(context, pointer)?,
+                value: match value {
+                    Some(value) => Some(self.clone_expression(context, value)?),
+                    None => None,
+                },
+                expected: match expected {
+                    Some(expected) => Some(self.clone_expression(context, expected)?),
+                    None => None,
+                },
             },
             ExprKind::LabelAddress(_)
             | ExprKind::VaStart { .. }

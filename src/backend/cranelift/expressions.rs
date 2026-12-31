@@ -418,6 +418,13 @@ impl Emitter<'_, '_> {
                 delta,
                 prefix,
             } => self.inc_dec(target, delta, prefix, at)?,
+            hir::ExprKind::Atomic {
+                op,
+                value_ty,
+                pointer,
+                value,
+                expected,
+            } => self.eval_atomic_builtin(op, value_ty, pointer, value, expected, at)?,
             hir::ExprKind::Call { callee, arguments } => self
                 .emit_call(callee, &arguments)?
                 .ok_or_else(|| self.frontend.error(at, "void function used as a value"))?,

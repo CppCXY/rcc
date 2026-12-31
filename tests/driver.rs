@@ -2364,6 +2364,128 @@ int main(void) {
 }
 
 #[test]
+fn supports_atomic_builtins_and_stdatomic_header() {
+    let source = r#"#include <stdatomic.h>
+
+static int roundtrip(atomic_int *value, int next) {
+    atomic_store(value, next);
+    return atomic_fetch_add(value, 2) + atomic_load(value);
+}
+
+int main(void) {
+    atomic_int x;
+    atomic_init(&x, 1);
+    if (atomic_load(&x) != 1)
+        return 1;
+    atomic_store(&x, 5);
+    if (atomic_load(&x) != 5)
+        return 2;
+    if (atomic_fetch_add(&x, 2) != 5 || atomic_load(&x) != 7)
+        return 3;
+    if (atomic_fetch_sub(&x, 3) != 7 || atomic_load(&x) != 4)
+        return 4;
+    atomic_store(&x, 0xF0);
+    if (atomic_fetch_or(&x, 0x0F) != 0xF0 || atomic_load(&x) != 0xFF)
+        return 5;
+    if (atomic_fetch_and(&x, 0x3C) != 0xFF || atomic_load(&x) != 0x3C)
+        return 6;
+    if (atomic_fetch_xor(&x, 0xFF) != 0x3C || atomic_load(&x) != 0xC3)
+        return 7;
+    if (atomic_exchange(&x, 42) != 0xC3 || atomic_load(&x) != 42)
+        return 8;
+    int expected = 42;
+    if (!atomic_compare_exchange_strong(&x, &expected, 50) ||
+        atomic_load(&x) != 50)
+        return 9;
+    expected = 49;
+    if (atomic_compare_exchange_strong(&x, &expected, 60) ||
+        expected != 50 || atomic_load(&x) != 50)
+        return 10;
+    atomic_store_explicit(&x, 3, memory_order_relaxed);
+    if (atomic_load_explicit(&x, memory_order_acquire) != 3)
+        return 11;
+    int second = 3;
+    if (!atomic_compare_exchange_weak_explicit(&x, &second, 9,
+                                                memory_order_acq_rel,
+                                                memory_order_relaxed) ||
+        atomic_load(&x) != 9)
+        return 12;
+
+    atomic_bool flag = 0;
+    if (atomic_load(&flag))
+        return 13;
+    atomic_store(&flag, 1);
+    if (!atomic_load(&flag))
+        return 14;
+    if (atomic_exchange(&flag, 0) != 1 || atomic_load(&flag))
+        return 15;
+    atomic_flag lock = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&lock))
+        return 16;
+    if (!atomic_flag_test_and_set(&lock))
+        return 17;
+    atomic_flag_clear(&lock);
+    if (atomic_flag_test_and_set(&lock))
+        return 18;
+    atomic_flag_clear(&lock);
+
+    if (roundtrip(&x, 5) != 12 || atomic_load(&x) != 7)
+        return 19;
+    __atomic_store_n(&x, 10, 3);
+    if (__atomic_load_n(&x, 2) != 10)
+        return 20;
+    if (__atomic_fetch_add(&x, 5, 4) != 10 ||
+        __atomic_load_n(&x, 0) != 15)
+        return 21;
+    if (__atomic_exchange_n(&x, 20, 5) != 15)
+        return 22;
+    int third = 20;
+    if (!__atomic_compare_exchange_n(&x, &third, 30, 0, 5, 0))
+        return 23;
+    if (__sync_fetch_and_sub(&x, 5) != 30 ||
+        __atomic_load_n(&x, 5) != 25)
+        return 24;
+    int nand = __atomic_fetch_nand(&x, 0x0F, 5);
+    if (nand != 25 || __atomic_load_n(&x, 5) != ~(25 & 0x0F))
+        return 28;
+
+    _Atomic double real = 1.5;
+    if (atomic_exchange(&real, 2.5) != 1.5)
+        return 25;
+    double expected_real = 2.5;
+    if (!atomic_compare_exchange_strong(&real, &expected_real, 3.5) ||
+        atomic_load(&real) != 3.5)
+        return 26;
+    expected_real = 2.0;
+    if (atomic_compare_exchange_strong(&real, &expected_real, 4.5) ||
+        expected_real != 3.5 || atomic_load(&real) != 3.5)
+        return 27;
+    return 0;
+}
+"#;
+    for optimized in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("program.c");
+        let executable = directory.path().join("program.exe");
+        std::fs::write(&source_path, source).unwrap();
+        let compiled = if optimized {
+            compile_optimized(&source_path, &executable)
+        } else {
+            compile(&source_path, &executable, false)
+        };
+        success(&compiled);
+        let run = Command::new(executable).output().unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "optimized={optimized}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+#[test]
 fn applies_alignas_to_globals_locals_and_record_fields() {
     let run = compile_and_run_source(
         r#"#include <stddef.h>
@@ -2555,6 +2677,18 @@ fn rejects_invalid_uses_of_the_added_syntax() {
         (
             "struct S { int x; }; _Atomic struct S value; int main(void) { return 0; }\n",
             "_Atomic is only supported for scalar types",
+        ),
+        (
+            "int main(void) { return __atomic_load_n(1, 0); }\n",
+            "expects a pointer argument",
+        ),
+        (
+            "int main(void) { _Atomic int x = 1; return __atomic_load_n(&x, 7); }\n",
+            "memory order must be an integer from 0 through 5",
+        ),
+        (
+            "int main(void) { _Atomic double x = 1.0; return (int)__atomic_fetch_add(&x, 1.0, 0); }\n",
+            "requires an integer object other than _Bool",
         ),
         (
             "int main(void) { _Thread_local int value = 1; return value; }\n",

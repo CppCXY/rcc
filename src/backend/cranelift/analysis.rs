@@ -258,6 +258,20 @@ pub(super) fn analyze_function(
                             tasks.push(Task::Expression(argument));
                         }
                     }
+                    hir::ExprKind::Atomic {
+                        pointer,
+                        value,
+                        expected,
+                        ..
+                    } => {
+                        tasks.push(Task::Expression(*pointer));
+                        if let Some(value) = value {
+                            tasks.push(Task::Expression(*value));
+                        }
+                        if let Some(expected) = expected {
+                            tasks.push(Task::Expression(*expected));
+                        }
+                    }
                     hir::ExprKind::Unary { operand, .. } => {
                         tasks.push(Task::Expression(*operand));
                     }
