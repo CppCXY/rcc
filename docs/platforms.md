@@ -158,4 +158,5 @@ so that it is valid in both executables and shared objects.
 - System V stack-passed aggregates requiring more than 16-byte alignment are
   not supported and produce an error.
 - macOS arm64 is not an implemented target.
-- Only x86-64 platforms are available; 32-bit targets are rejected.
+- Only x86-64 platforms are implemented; 32-bit targets are rejected. Linux
+  AArch64 is planned but deferred; see the [ARM64 support plan](arm64-plan.md).

@@ -77,3 +77,5 @@ cargo build --release
   workflows.
 - [OSS tests](oss_test/README.md): optional upstream ecosystem tests for Lua
   and zlib, including the Linux-only OSS test workflow.
+- [ARM64 plan](docs/arm64-plan.md): deferred Linux AArch64 cross-compilation
+  plan; not currently being implemented.
