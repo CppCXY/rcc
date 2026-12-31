@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
+use super::decl::ArrayBound;
 use super::support::{
     StringPrefix, builtin_callee_name, builtin_type, compound_operator, node_identifier,
     parse_character_literal, parse_float_literal, parse_int_literal, promote_integer,
@@ -1011,7 +1012,7 @@ impl Lowerer<'_> {
             direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::SizeofKeyword));
         let alignof = alignof || !is_sizeof;
         let ty = if let Some(type_id) = child(node, K::TypeId) {
-            if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id) {
+            if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id)? {
                 return Ok(size);
             }
             self.sizeof_type_or_expression(&type_id)?
@@ -1021,13 +1022,13 @@ impl Lowerer<'_> {
                 .find(|child| !is_kind(child, K::TypeId))
                 .ok_or_else(|| self.error(node, "sizeof/alignof has no operand"))?;
             if is_kind(&operand, K::TypeId) {
-                if !alignof && let Some(size) = self.vla_size_from_type_id(&operand) {
+                if !alignof && let Some(size) = self.vla_size_from_type_id(&operand)? {
                     return Ok(size);
                 }
                 self.sizeof_type_or_expression(&operand)?
             } else if is_kind(&operand, K::ParenExpr) {
                 if let Some(type_id) = child(&operand, K::TypeId) {
-                    if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id) {
+                    if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id)? {
                         return Ok(size);
                     }
                     self.sizeof_type_or_expression(&type_id)?
@@ -1102,9 +1103,77 @@ impl Lowerer<'_> {
         ))
     }
 
-    fn vla_size_from_type_id(&mut self, type_id: &CppSyntaxNode) -> Option<ExprId> {
-        let expression = self.named_type_expression(type_id)?;
-        self.vla_size_expression(expression)
+    fn vla_size_from_type_id(&mut self, type_id: &CppSyntaxNode) -> Result<Option<ExprId>, String> {
+        if let Some(expression) = self.named_type_expression(type_id)
+            && let Some(size) = self.vla_size_expression(expression)
+        {
+            return Ok(Some(size));
+        }
+        if child(type_id, K::Declarator).is_some()
+            || !type_id
+                .children()
+                .any(|child| is_kind(&child, K::ArrayType))
+        {
+            return Ok(None);
+        }
+        let (ty, mut bounds) = self.abstract_type_vla(type_id)?;
+        if !bounds
+            .iter()
+            .any(|bound| matches!(bound, ArrayBound::Variable(_)))
+        {
+            return Ok(None);
+        }
+        let at = offset(type_id);
+        let size_type = self.program.types.size_type();
+        let mut element = ty;
+        let mut dimension_count = 0usize;
+        while let TypeKind::Array(inner, _) = self.program.types.kind(element).clone() {
+            element = inner;
+            dimension_count += 1;
+        }
+        if dimension_count != bounds.len() {
+            return Err(self.error(type_id, "array type has an inconsistent number of bounds"));
+        }
+        let element_size = self
+            .program
+            .types
+            .size_of(element)
+            .ok_or_else(|| self.error(type_id, "array has an incomplete element type"))?;
+        bounds.reverse();
+        let mut lengths = Vec::with_capacity(bounds.len());
+        for bound in bounds {
+            lengths.push(match bound {
+                ArrayBound::Constant(length) => {
+                    self.add_expr(ExprKind::Int(length as i128), size_type, at)
+                }
+                ArrayBound::Variable(expression) => self.cast(expression, size_type, at),
+            });
+        }
+        let mut product = lengths
+            .first()
+            .copied()
+            .ok_or_else(|| self.error(type_id, "variable length array has no bound"))?;
+        for length in lengths.into_iter().skip(1) {
+            product = self.add_expr(
+                ExprKind::Binary {
+                    op: ir::BinaryOp::Multiply,
+                    left: product,
+                    right: length,
+                },
+                size_type,
+                at,
+            );
+        }
+        let element_size = self.add_expr(ExprKind::Int(element_size as i128), size_type, at);
+        Ok(Some(self.add_expr(
+            ExprKind::Binary {
+                op: ir::BinaryOp::Multiply,
+                left: product,
+                right: element_size,
+            },
+            size_type,
+            at,
+        )))
     }
 
     fn named_type_expression(&mut self, type_id: &CppSyntaxNode) -> Option<ExprId> {

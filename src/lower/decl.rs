@@ -1513,6 +1513,24 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn abstract_type(&mut self, node: &CppSyntaxNode) -> Result<TypeId, String> {
+        let (ty, _) = self.abstract_type_in_mode(node, DeclaratorMode::Normal)?;
+        Ok(ty)
+    }
+
+    /// Parse a type name that may contain runtime array bounds. The returned
+    /// bounds are in parser order (innermost dimension first).
+    pub(super) fn abstract_type_vla(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Result<(TypeId, Vec<ArrayBound>), String> {
+        self.abstract_type_in_mode(node, DeclaratorMode::LocalVla)
+    }
+
+    fn abstract_type_in_mode(
+        &mut self,
+        node: &CppSyntaxNode,
+        mode: DeclaratorMode,
+    ) -> Result<(TypeId, Vec<ArrayBound>), String> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "type has no specifiers"))?;
         let (base, storage) = self.parse_specifiers(&specs)?;
@@ -1524,7 +1542,7 @@ impl Lowerer<'_> {
             if name.is_some() {
                 return Err(self.error(&declarator, "unexpected name in type name"));
             }
-            Ok(ty)
+            Ok((ty, Vec::new()))
         } else {
             let mut suffixes = Vec::new();
             for suffix_node in node.children() {
@@ -1540,15 +1558,9 @@ impl Lowerer<'_> {
             let mut bounds = Vec::new();
             let mut functions = Vec::new();
             for suffix in suffixes.iter().rev() {
-                ty = self.apply_declarator_suffix(
-                    suffix,
-                    ty,
-                    DeclaratorMode::Normal,
-                    &mut bounds,
-                    &mut functions,
-                )?;
+                ty = self.apply_declarator_suffix(suffix, ty, mode, &mut bounds, &mut functions)?;
             }
-            Ok(ty)
+            Ok((ty, bounds))
         }
     }
 

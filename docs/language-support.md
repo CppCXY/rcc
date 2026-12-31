@@ -32,7 +32,8 @@ or behave differently from GCC and Clang.
   short-circuit `&&` and `||`.
 - Conditional and comma expressions, assignment and compound assignment,
   prefix and postfix `++`/`--`.
-- `sizeof` and `_Alignof`.
+- `sizeof` and `_Alignof`; `sizeof` accepts runtime-bound array type names such
+  as `sizeof(int[n])`.
 - Explicit and implicit numeric conversions, pointer arithmetic and
   subscripting, and `.`/`->` member access.
 - C11 `_Generic` selection. The controlling expression is converted as an
@@ -127,9 +128,9 @@ The following limits apply to the current implementation:
 - **Variable-length arrays:** automatic VLAs are allocated with `malloc` and
   released on normal scope exit, `break`, `continue`, `goto`, and `return`.
   A `longjmp` that leaves the scope bypasses that cleanup. VLA typedefs,
-  runtime-bound type names in `sizeof(int[n])`, and using a row of a
-  multidimensional VLA as a pointer (for example `a[i]` without the remaining
-  subscripts) are not supported. Jumping into a VLA scope is not diagnosed.
+  and using a row of a multidimensional VLA as a pointer (for example `a[i]`
+  without the remaining subscripts) are not supported. Jumping into a VLA
+  scope is not diagnosed.
 - **Atomic and thread-local details:** atomic objects are limited to scalar
   integer, pointer, `float`, and `double` types. Atomic aggregates, atomic
   bit-fields, and atomic `long double` are not supported. Block-scope

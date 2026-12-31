@@ -1937,6 +1937,22 @@ static int parameter_vla(int n, int values[n]) {
     return total + (int)sizeof(values);
 }
 
+static int runtime_sizeof_type_names(int n, int m) {
+    if (sizeof(int[n]) != (unsigned long long)n * sizeof(int))
+        return 1;
+    if (sizeof(int[n][m]) != (unsigned long long)n * m * sizeof(int))
+        return 2;
+    int evaluated = 0;
+    unsigned long long size = sizeof(int[(evaluated++, n)]);
+    if (evaluated != 1)
+        return 3;
+    if (size != (unsigned long long)n * sizeof(int))
+        return 4;
+    if (sizeof(int[3][4]) != 12 * sizeof(int))
+        return 5;
+    return 0;
+}
+
 static int fixed[4] = { 1, 2, 3, 4 };
 
 int main(void) {
@@ -1955,6 +1971,8 @@ int main(void) {
         values[i] = initial[i % 3] + i;
     if (values[0] != 7 || values[1] != 9 || values[2] != 11 || values[4] != 12)
         return 5;
+    if (runtime_sizeof_type_names(3, 5) != 0)
+        return 6;
     return 0;
 }
 "#,
