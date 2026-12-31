@@ -13,7 +13,7 @@ use cranelift_object::ObjectProduct;
 use object::write::Relocation;
 use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 
-use super::FunctionUnwind;
+use super::{FunctionUnwind, UnwindData};
 
 #[derive(Clone, Debug)]
 enum WinUnwindCode {
@@ -355,7 +355,10 @@ fn emit_windows_unwind(
         size: 32,
     };
     for function in functions {
-        let unwind_offset = object.append_section_data(xdata, &function.bytes, 4);
+        let UnwindData::WindowsX64(bytes) = &function.data else {
+            return Err("Windows unwind information is missing for a function".into());
+        };
+        let unwind_offset = object.append_section_data(xdata, bytes, 4);
         let entry = object.append_section_data(pdata, &[0; 12], 4);
         let symbol = product.functions[function.id]
             .as_ref()
@@ -402,7 +405,11 @@ pub(super) fn function_unwind(
     let bytes = rewrite_windows_unwind(&original, compiled.code_buffer())?;
     let size = u32::try_from(compiled.code_buffer().len())
         .map_err(|_| "function is too large".to_string())?;
-    Ok(FunctionUnwind { id, size, bytes })
+    Ok(FunctionUnwind {
+        id,
+        size,
+        data: UnwindData::WindowsX64(bytes),
+    })
 }
 
 pub(super) fn emit(

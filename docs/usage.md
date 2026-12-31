@@ -128,8 +128,12 @@ lowering and optimization behavior is described in
 | `-L <dir>`, `-L<dir>` | Add a library search directory. |
 | `-Wl,<arg>` | Forward arguments to the platform linker; comma-separated values are split. |
 | `-Xlinker <arg>` | Forward one argument to the platform linker. |
-| `-shared` | Produce a shared library. Supported on Windows; rejected on Linux. |
+| `-shared` | Produce a shared library. On Linux this enables PIC automatically. |
+| `-pie` | Produce a PIE executable on Linux; enables PIC automatically. |
+| `-no-pie` | Do not request a PIE executable (the Linux default is non-PIE). |
 | `-static` | Request static linking. Supported on Linux; on Windows the CRT is already statically linked. |
+| `-fPIC`, `-fpic`, `-fPIE`, `-fpie` | Enable PIC code generation on Linux. |
+| `-fno-pic`, `-fno-PIE` | Explicitly disable PIC even when linking `-shared` or `-pie`. |
 
 For example, use `-Wl,/SUBSYSTEM:CONSOLE` on Windows or
 `-Wl,-rpath,/opt/lib` on Linux. Linker-specific arguments must match the
@@ -138,7 +142,8 @@ selected linker.
 ### Compatibility and information
 
 - `-g`, `-g*`: accepted for compatibility; no debug information is emitted.
-- `-f*`: accepted for compatibility; flags do not alter code generation.
+- `-f*`: compatibility switches are accepted; the PIC/PIE spellings above alter
+  Linux code generation.
 - `-pthread`: accepted for compatibility; it does not add linker arguments.
 - `-x c`, `-x none`: select or reset explicit input-language classification.
 - `--target=<triple>`: accepted only for the current platform's supported
@@ -165,7 +170,8 @@ are in [Platforms](platforms.md).
 
 `-S` writes a platform disassembler listing rather than GNU-style assembly that
 can be fed back to an assembler. `-g` does not emit DWARF or CodeView data.
-Linux supports only non-PIE and static executables; shared libraries and PIE
-executables are rejected, and `-fPIC` does not change code generation. See
-[Language support](language-support.md#limitations) for the remaining language
-and target limits.
+Linux supports non-PIE, PIE, shared, and static linking. `-shared` and `-pie`
+use PIC code generation; an explicit `-fno-pic` disables it and may make the
+link fail where PC-relative references cross preemptible symbols. See [Language
+support](language-support.md#limitations) for the remaining language and target
+limits.

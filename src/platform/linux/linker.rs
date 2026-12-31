@@ -18,20 +18,6 @@ pub(super) fn link(
 ) -> Result<(), String> {
     let linker = find_linker()?;
     let expanded = expand_extra_arguments(extra_arguments)?;
-    if expanded.iter().any(|argument| argument == "-shared") {
-        return Err(
-            "shared libraries are not supported on Linux yet: rcc's ELF objects are \
-             non-PIC and use absolute .eh_frame relocations; link an executable instead"
-                .into(),
-        );
-    }
-    if expanded.iter().any(|argument| argument == "-pie") {
-        return Err(
-            "PIE executables are not supported on Linux yet: rcc's ELF objects use \
-             non-PIC code and absolute .eh_frame relocations"
-                .into(),
-        );
-    }
     let arguments = command_arguments(environment, inputs, output, &expanded)?;
     let result = Command::new(&linker)
         .args(&arguments)
@@ -77,12 +63,12 @@ fn command_arguments(
     output: &Path,
     expanded: &[String],
 ) -> Result<Vec<OsString>, String> {
-    // `link` rejects shared objects for now because rcc's ELF objects are
-    // non-PIC.  Keep the layout branches here so the startup-file order is
-    // already in place when PIC generation is implemented.
     let shared = expanded.iter().any(|argument| argument == "-shared");
+    let pie = expanded.iter().any(|argument| argument == "-pie");
     let static_link = expanded.iter().any(|argument| argument == "-static");
-    debug_assert!(!shared);
+    if shared && pie {
+        return Err("cannot combine -shared and -pie on the same link".into());
+    }
 
     let mut arguments = Vec::new();
     arguments.push(OsString::from("-o"));
@@ -90,12 +76,13 @@ fn command_arguments(
     if shared {
         arguments.push(OsString::from("-shared"));
     }
+    if pie {
+        arguments.push(OsString::from("-pie"));
+    }
     if static_link {
         arguments.push(OsString::from("-static"));
     }
-    if !shared {
-        arguments.push(OsString::from("--eh-frame-hdr"));
-    }
+    arguments.push(OsString::from("--eh-frame-hdr"));
     if !shared && !static_link {
         let loader = environment.dynamic_loader().ok_or_else(|| {
             "the dynamic loader for Linux x64 was not found; install the libc \
@@ -108,22 +95,38 @@ fn command_arguments(
 
     let startup = environment.startup();
     if !shared {
-        let crt1 = startup.crt1.as_ref().ok_or_else(|| {
-            "crt1.o was not found in the Linux library directories; install the \
-             C runtime startup objects or set RCC_SYSROOT"
-                .to_string()
-        })?;
-        arguments.push(crt1.as_os_str().to_os_string());
+        let startup_object = if pie {
+            startup.scrt1.as_ref().ok_or_else(|| {
+                "Scrt1.o was not found in the Linux library directories; install the \
+                 C runtime startup objects or set RCC_SYSROOT"
+                    .to_string()
+            })?
+        } else {
+            startup.crt1.as_ref().ok_or_else(|| {
+                "crt1.o was not found in the Linux library directories; install the \
+                 C runtime startup objects or set RCC_SYSROOT"
+                    .to_string()
+            })?
+        };
+        arguments.push(startup_object.as_os_str().to_os_string());
     }
     if let Some(crti) = &startup.crti {
         arguments.push(crti.as_os_str().to_os_string());
+    }
+    if (shared || pie)
+        && let Some(crtbegin) = &startup.crtbegin_shared
+    {
+        arguments.push(crtbegin.as_os_str().to_os_string());
     }
     for input in inputs {
         arguments.push(input.as_os_str().to_os_string());
     }
 
     for argument in expanded {
-        if argument == "-shared" || argument == "-static" {
+        if matches!(
+            argument.as_str(),
+            "-shared" | "-static" | "-pie" | "-no-pie"
+        ) {
             continue;
         }
         arguments.push(OsString::from(argument));
@@ -157,6 +160,11 @@ fn command_arguments(
         arguments.push(OsString::from("-lc"));
     }
 
+    if (shared || pie)
+        && let Some(crtend) = &startup.crtend_shared
+    {
+        arguments.push(crtend.as_os_str().to_os_string());
+    }
     if let Some(crtn) = &startup.crtn {
         arguments.push(crtn.as_os_str().to_os_string());
     }
@@ -200,6 +208,51 @@ fn expand_extra_arguments(arguments: &[String]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::linux::environment::{DynamicLoader, StartupFiles};
+
+    fn test_environment() -> LinuxEnvironment {
+        let root = Path::new("/virtual/toolchain");
+        LinuxEnvironment::for_test(
+            vec![root.join("lib")],
+            Some(root.join("gcc")),
+            StartupFiles {
+                crt1: Some(root.join("crt1.o")),
+                scrt1: Some(root.join("Scrt1.o")),
+                crti: Some(root.join("crti.o")),
+                crtn: Some(root.join("crtn.o")),
+                crtbegin_shared: Some(root.join("crtbeginS.o")),
+                crtend_shared: Some(root.join("crtendS.o")),
+            },
+            Some(DynamicLoader {
+                guest: "/lib64/ld-linux-x86-64.so.2".into(),
+            }),
+        )
+    }
+
+    fn link_arguments(expanded: &[&str]) -> Result<Vec<String>, String> {
+        let environment = test_environment();
+        let expanded: Vec<String> = expanded
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect();
+        let expanded = expand_extra_arguments(&expanded)?;
+        let arguments = command_arguments(
+            &environment,
+            &[PathBuf::from("unit.o")],
+            Path::new("program"),
+            &expanded,
+        )?;
+        Ok(arguments
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    fn contains_path(arguments: &[String], expected: &str) -> bool {
+        arguments
+            .iter()
+            .any(|argument| Path::new(argument) == Path::new(expected))
+    }
 
     #[test]
     fn expands_gcc_and_cmake_linker_spellings() {
@@ -229,5 +282,69 @@ mod tests {
                 "/opt/lib",
             ]
         );
+    }
+
+    #[test]
+    fn links_non_pie_executables_with_crt1() {
+        let arguments = link_arguments(&[]).unwrap();
+        assert!(arguments.contains(&"--eh-frame-hdr".to_string()));
+        assert!(arguments.contains(&"-dynamic-linker".to_string()));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crt1.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crti.o"));
+        assert!(!arguments.contains(&"--start-group".to_string()));
+        assert!(arguments.contains(&"-lc".to_string()));
+        assert!(!arguments.contains(&"-pie".to_string()));
+        assert!(!arguments.contains(&"-shared".to_string()));
+    }
+
+    #[test]
+    fn links_pie_executables_with_scrt1_and_shared_crt_objects() {
+        let arguments = link_arguments(&["-pie"]).unwrap();
+        assert!(arguments.contains(&"-pie".to_string()));
+        assert!(arguments.contains(&"--eh-frame-hdr".to_string()));
+        assert!(arguments.contains(&"-dynamic-linker".to_string()));
+        assert!(contains_path(&arguments, "/virtual/toolchain/Scrt1.o"));
+        assert!(!contains_path(&arguments, "/virtual/toolchain/crt1.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crti.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtbeginS.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtendS.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtn.o"));
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "-pie")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn links_shared_objects_without_executable_startup_files() {
+        let arguments = link_arguments(&["-shared", "-Wl,-soname,libexample.so.1"]).unwrap();
+        assert!(arguments.contains(&"-shared".to_string()));
+        assert!(arguments.contains(&"-soname".to_string()));
+        assert!(arguments.contains(&"libexample.so.1".to_string()));
+        assert!(!arguments.contains(&"-pie".to_string()));
+        assert!(!arguments.contains(&"-dynamic-linker".to_string()));
+        assert!(arguments.contains(&"--eh-frame-hdr".to_string()));
+        assert!(!contains_path(&arguments, "/virtual/toolchain/crt1.o"));
+        assert!(!contains_path(&arguments, "/virtual/toolchain/Scrt1.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crti.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtbeginS.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtendS.o"));
+        assert!(contains_path(&arguments, "/virtual/toolchain/crtn.o"));
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "-shared")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_shared_and_pie_modes() {
+        let error = link_arguments(&["-shared", "-pie"]).unwrap_err();
+        assert!(error.contains("cannot combine -shared and -pie"));
     }
 }

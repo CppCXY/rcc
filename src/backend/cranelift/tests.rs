@@ -70,10 +70,31 @@ fn compile_linux_with_includes(source: &str, include_paths: Vec<PathBuf>) -> Vec
     object
 }
 
+fn compile_linux_pic(source: &str) -> Vec<u8> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("linux-pic.c");
+    std::fs::write(&path, source).unwrap();
+    let object =
+        try_compile_linux_path_with_pic(&path, Vec::new(), &ParseOptions::default(), true).unwrap();
+    if let Some(output) = std::env::var_os("RCC_TEST_KEEP_ELF") {
+        std::fs::write(output, &object).unwrap();
+    }
+    object
+}
+
 fn try_compile_linux_path(
     path: &Path,
     include_paths: Vec<PathBuf>,
     parse_options: &ParseOptions,
+) -> Result<Vec<u8>, String> {
+    try_compile_linux_path_with_pic(path, include_paths, parse_options, false)
+}
+
+fn try_compile_linux_path_with_pic(
+    path: &Path,
+    include_paths: Vec<PathBuf>,
+    parse_options: &ParseOptions,
+    pic: bool,
 ) -> Result<Vec<u8>, String> {
     let platform = LinuxTestPlatform { include_paths };
     let compiler = compiler_env::current();
@@ -84,6 +105,7 @@ fn try_compile_linux_path(
         target: LINUX_TARGET.triple.into(),
         abi: AbiKind::SystemVX64,
         unwind: UnwindPolicy::SystemVEhFrame,
+        pic,
     };
     CraneliftBackend.emit_object(&frontend, &program, &options)
 }
@@ -332,6 +354,92 @@ int call_dispatch(int index) { return dispatch(index); }
             }
         }
     }
+}
+
+#[test]
+fn emits_pic_elf_objects_with_pc_relative_eh_frame_relocations() {
+    let object = compile_linux_pic(
+        r#"
+extern int external_value;
+extern int external_function(int);
+int global_value = 7;
+int *global_pointer = &global_value;
+int local_array[4];
+
+int call_external(void) {
+    return external_function(external_value);
+}
+
+int address_of_external(void) {
+    return (int)(long)&external_value;
+}
+
+int *local_pointer(void) {
+    return local_array;
+}
+
+int local_calls(int value) {
+    return value > 0 ? call_external() + global_value : external_function(value);
+}
+"#,
+    );
+    let file = object::File::parse(&*object).unwrap();
+    assert_eq!(file.format(), BinaryFormat::Elf);
+    let text = file.section_by_name(".text").unwrap();
+    let text_relocations: Vec<_> = text.relocations().collect();
+    assert!(
+        text_relocations
+            .iter()
+            .any(|(_, relocation)| relocation.kind() == object::RelocationKind::GotRelative),
+        "PIC code must address globals through the GOT: {text_relocations:?}"
+    );
+    assert!(
+        text_relocations
+            .iter()
+            .any(|(_, relocation)| relocation.kind() == object::RelocationKind::PltRelative),
+        "PIC calls to external functions must use PLT relocations: {text_relocations:?}"
+    );
+    assert!(
+        text_relocations
+            .iter()
+            .all(|(_, relocation)| relocation.kind() != object::RelocationKind::Absolute),
+        "PIC text must not contain absolute relocations: {text_relocations:?}"
+    );
+
+    let eh_frame = file.section_by_name(".eh_frame").unwrap();
+    let unwind_relocations: Vec<_> = eh_frame.relocations().collect();
+    assert!(!unwind_relocations.is_empty());
+    assert!(
+        unwind_relocations.iter().all(|(_, relocation)| {
+            relocation.kind() == object::RelocationKind::Relative && relocation.size() == 32
+        }),
+        "unwind addresses must be PC-relative: {unwind_relocations:?}"
+    );
+}
+
+#[test]
+fn emits_pic_elf_object_with_a_pie_entry_point() {
+    let object = compile_linux_pic(
+        r#"
+int global_value = 3;
+int main(void) {
+    return global_value - 3;
+}
+"#,
+    );
+    let file = object::File::parse(&*object).unwrap();
+    assert_eq!(file.format(), BinaryFormat::Elf);
+    assert!(file.symbol_by_name("main").is_some());
+    let text = file.section_by_name(".text").unwrap();
+    assert!(text.relocations().all(|(_, relocation)| {
+        relocation.kind() == object::RelocationKind::GotRelative
+            || relocation.kind() == object::RelocationKind::PltRelative
+            || relocation.kind() == object::RelocationKind::Relative
+    }));
+    let eh_frame = file.section_by_name(".eh_frame").unwrap();
+    assert!(eh_frame.relocations().all(|(_, relocation)| {
+        relocation.kind() == object::RelocationKind::Relative && relocation.size() == 32
+    }));
 }
 
 #[test]

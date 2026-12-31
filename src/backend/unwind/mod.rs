@@ -6,10 +6,12 @@
 //! to record/emit the selected format.
 
 use crate::platform;
+mod systemv;
 mod windows_x64;
 
 use cranelift_codegen::CompiledCode;
 use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::isa::unwind::CfaUnwindInfo;
 use cranelift_module::FuncId;
 use cranelift_object::ObjectProduct;
 
@@ -44,7 +46,12 @@ impl UnwindPolicy {
 pub struct FunctionUnwind {
     pub(super) id: FuncId,
     pub(super) size: u32,
-    pub(super) bytes: Vec<u8>,
+    pub(super) data: UnwindData,
+}
+
+pub(super) enum UnwindData {
+    WindowsX64(Vec<u8>),
+    SystemV(CfaUnwindInfo),
 }
 
 pub fn function_unwind(
@@ -56,7 +63,7 @@ pub fn function_unwind(
     match policy {
         UnwindPolicy::None => Ok(None),
         UnwindPolicy::WindowsX64 => windows_x64::function_unwind(isa, id, compiled).map(Some),
-        UnwindPolicy::SystemVEhFrame => Ok(None),
+        UnwindPolicy::SystemVEhFrame => systemv::function_unwind(isa, id, compiled).map(Some),
     }
 }
 
@@ -68,6 +75,6 @@ pub fn emit(
     match policy {
         UnwindPolicy::None => Ok(()),
         UnwindPolicy::WindowsX64 => windows_x64::emit(product, functions),
-        UnwindPolicy::SystemVEhFrame => Ok(()),
+        UnwindPolicy::SystemVEhFrame => systemv::emit(product, functions),
     }
 }

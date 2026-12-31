@@ -25,6 +25,8 @@ pub struct Options {
     pub abi: AbiKind,
     /// Unwind metadata format selected for the target object format.
     pub unwind: UnwindPolicy,
+    /// Emit position-independent code using GOT-relative symbol addresses.
+    pub pic: bool,
 }
 
 impl Default for Options {
@@ -34,6 +36,7 @@ impl Default for Options {
             target: String::new(),
             abi: AbiKind::WindowsX64,
             unwind: UnwindPolicy::None,
+            pic: false,
         }
     }
 }

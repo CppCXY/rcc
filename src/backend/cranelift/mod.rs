@@ -76,6 +76,9 @@ fn object(
     flags
         .set("opt_level", &options.opt_level)
         .map_err(|error| format!("invalid optimization level: {error}"))?;
+    flags
+        .set("is_pic", &options.pic.to_string())
+        .map_err(|error| format!("cannot configure position-independent code: {error}"))?;
     let tls_model = if options.target.contains("windows") {
         "coff"
     } else if options.target.contains("linux") {
@@ -114,11 +117,8 @@ fn object(
         .map_err(|error| format!("cannot select target: {error}"))?
         .finish(settings::Flags::new(flags))
         .map_err(|error| format!("cannot configure target: {error}"))?;
-    let mut builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
+    let builder = ObjectBuilder::new(isa, "rcc", default_libcall_names())
         .map_err(|error| format!("cannot create object builder: {error}"))?;
-    if options.unwind == UnwindPolicy::SystemVEhFrame {
-        builder.unwind_info(true);
-    }
     let mut module = ObjectModule::new(builder);
     if module.target_config().default_call_conv != abi.default_call_conv() {
         return Err(format!(

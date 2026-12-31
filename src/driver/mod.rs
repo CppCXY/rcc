@@ -9,7 +9,7 @@ use crate::frontend::{self, CStandard, MacroOp, ParseOptions};
 use crate::ir;
 use crate::lower;
 use crate::opt;
-use crate::platform::{self, Platform};
+use crate::platform::{self, AbiKind, Platform};
 
 const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
 
@@ -36,7 +36,9 @@ Preprocessor and language:
   -x c                         treat following inputs as C source
   -L <dir>, -l<name>           linker search path / library
   -Wl,<arg>                    pass an argument to the linker
-  -shared, -static             pass through to the linker
+  -shared, -pie, -static        produce a shared object, PIE, or static link
+  -fPIC, -fPIE                  emit position-independent code on Linux
+  -fno-pic, -fno-pie            disable automatic PIC for -shared/-pie
   -O0/-O1/-O2/-O3/-Os/-Oz/-Og  optimization level
   -g                            accepted (debug info is not emitted yet)
   -Wall/-Wextra/-Werror/-w      diagnostic policy
@@ -80,6 +82,8 @@ struct Cli {
     emit_dependencies: bool,
     dependency_file: Option<PathBuf>,
     dependency_target: Option<String>,
+    /// Explicit `-fPIC`/`-fPIE` or `-fno-pic`/`-fno-pie` selection.
+    pic: Option<bool>,
 }
 
 pub fn main() -> ExitCode {
@@ -129,6 +133,12 @@ fn run() -> Result<(), String> {
     cli.backend_options.target = platform.target().triple.to_string();
     cli.backend_options.abi = platform.target().abi;
     cli.backend_options.unwind = UnwindPolicy::for_target(platform.target())?;
+    let link_requests_pic = cli
+        .link_args
+        .iter()
+        .any(|argument| argument == "-shared" || argument == "-pie");
+    cli.backend_options.pic = matches!(platform.target().abi, AbiKind::SystemVX64)
+        && cli.pic.unwrap_or(link_requests_pic);
     let sources: Vec<_> = cli
         .inputs
         .iter()
@@ -465,6 +475,10 @@ fn parse_arguments() -> Result<Cli, String> {
                 "-pthread" => {}
                 "-v" | "--verbose" => {}
                 "-static" | "-shared" => cli.link_args.push(text.clone()),
+                "-pie" => cli.link_args.push(text.clone()),
+                "-no-pie" => {}
+                "-fPIC" | "-fpic" | "-fPIE" | "-fpie" => cli.pic = Some(true),
+                "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" => cli.pic = Some(false),
                 "-w" => cli.suppress_warnings = true,
                 "-Werror" | "-Werror=all" => cli.warnings_as_errors = true,
                 "-Werror=cpp" => cli.warnings_as_errors = true,

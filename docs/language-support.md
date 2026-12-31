@@ -163,10 +163,11 @@ The following limits apply to the current implementation:
   information.
 - **Preprocessor and source locations:** `#line` does not affect diagnostic
   locations. `#include MACRO` supports only simple object-macro expansion.
-- **Linux object model:** only non-PIE executables and static executables are
-  supported. `-shared`, PIE, PIC code generation, and the PC-relative `.eh_frame`
-  relocations required by shared libraries are not implemented. `-fPIC` is
-  accepted but does not change code generation.
+- **Linux object model:** non-PIE executables, PIE executables, shared objects,
+  and static executables are supported. `-shared` and `-pie` enable PIC code
+  generation automatically; `-fPIC`/`-fPIE` select it explicitly. Call and data
+  references use PLT/GOT relocations, and `.eh_frame` uses PC-relative
+  relocations against section symbols.
 - **System V aggregate alignment:** stack-passed aggregates requiring more than
   16-byte alignment are not supported and produce an error.
 - **Debug and assembly output:** `-g` is accepted but emits no DWARF or CodeView

@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default)]
 pub(super) struct StartupFiles {
     pub crt1: Option<PathBuf>,
+    pub scrt1: Option<PathBuf>,
     pub crti: Option<PathBuf>,
     pub crtn: Option<PathBuf>,
+    pub crtbegin_shared: Option<PathBuf>,
+    pub crtend_shared: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,12 +81,13 @@ impl LinuxEnvironment {
         }
 
         let library_paths = discover_library_paths(&root);
-        let startup = find_startup_files(&library_paths);
+        let gcc_library_dir = gcc.as_ref().map(|install| install.library_dir.clone());
+        let startup = find_startup_files(&library_paths, gcc_library_dir.as_deref());
         let dynamic_loader = find_dynamic_loader(&root);
         Ok(Self {
             include_paths,
             library_paths,
-            gcc_library_dir: gcc.map(|install| install.library_dir),
+            gcc_library_dir,
             startup,
             dynamic_loader,
         })
@@ -107,6 +111,22 @@ impl LinuxEnvironment {
 
     pub(super) fn dynamic_loader(&self) -> Option<&DynamicLoader> {
         self.dynamic_loader.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        library_paths: Vec<PathBuf>,
+        gcc_library_dir: Option<PathBuf>,
+        startup: StartupFiles,
+        dynamic_loader: Option<DynamicLoader>,
+    ) -> Self {
+        Self {
+            include_paths: Vec::new(),
+            library_paths,
+            gcc_library_dir,
+            startup,
+            dynamic_loader,
+        }
     }
 }
 
@@ -148,9 +168,13 @@ fn discover_library_paths(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn find_startup_files(library_paths: &[PathBuf]) -> StartupFiles {
+fn find_startup_files(library_paths: &[PathBuf], gcc_library_dir: Option<&Path>) -> StartupFiles {
+    let mut directories = library_paths.to_vec();
+    if let Some(directory) = gcc_library_dir {
+        directories.push(directory.to_path_buf());
+    }
     let find = |names: &[&str]| {
-        library_paths.iter().find_map(|directory| {
+        directories.iter().find_map(|directory| {
             names
                 .iter()
                 .map(|name| directory.join(name))
@@ -159,8 +183,11 @@ fn find_startup_files(library_paths: &[PathBuf]) -> StartupFiles {
     };
     StartupFiles {
         crt1: find(&["crt1.o"]),
+        scrt1: find(&["Scrt1.o"]),
         crti: find(&["crti.o"]),
         crtn: find(&["crtn.o"]),
+        crtbegin_shared: find(&["crtbeginS.o"]),
+        crtend_shared: find(&["crtendS.o"]),
     }
 }
 
@@ -315,8 +342,11 @@ mod tests {
                 .any(|path| path.ends_with("usr/lib/x86_64-linux-gnu"))
         );
         assert!(environment.startup().crt1.is_some());
+        assert!(environment.startup().scrt1.is_some());
         assert!(environment.startup().crti.is_some());
         assert!(environment.startup().crtn.is_some());
+        assert!(environment.startup().crtbegin_shared.is_some());
+        assert!(environment.startup().crtend_shared.is_some());
         assert!(environment.dynamic_loader().is_some());
         if let Some(gcc) = environment.gcc_library_dir() {
             assert!(gcc.join("libgcc.a").is_file());

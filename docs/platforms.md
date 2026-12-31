@@ -120,8 +120,10 @@ values.
 
 The Linux platform builds linker arguments itself:
 
-- executable links include `crt1.o`, `crti.o`, input objects, the requested
-  libraries, `-lc`, and `crtn.o`;
+- executable links include `crt1.o` (or `Scrt1.o` for PIE), `crti.o`, input
+  objects, the requested libraries, `-lc`, and `crtn.o`;
+- PIE and shared links use `crtbeginS.o`/`crtendS.o` when those files are
+  present beside the installed startup objects;
 - static links add the discovered GCC library directory and `-lgcc`/`-lgcc_eh`
   to the library group, using `libgcc.a` in that directory as the signal;
 - `RCC_LINKER` selects an explicit linker; otherwise rcc tries `ld`, `ld.lld`,
@@ -130,10 +132,12 @@ The Linux platform builds linker arguments itself:
 `-S` uses `objdump` (or `llvm-objdump`) to disassemble a generated object.
 `RCC_OBJDUMP` selects an explicit disassembler.
 
-Linux currently supports non-PIE and statically linked executables. Shared
-objects and PIE executables are rejected because the ELF objects are non-PIC
-and use absolute `.eh_frame` relocations. `-fPIC` and similar switches are
-accepted for compatibility but do not change code generation.
+Linux supports non-PIE executables, PIE executables, shared objects, and static
+executables. `-shared` and `-pie` select position-independent code
+automatically. `-fPIC`, `-fpic`, `-fPIE`, and `-fpie` are also accepted, while
+`-fno-pic` and `-fno-pie` explicitly select non-PIC code generation. ELF
+`.eh_frame` uses PC-relative addresses and section-relative function references
+so that it is valid in both executables and shared objects.
 
 ## Environment variables
 
@@ -151,8 +155,6 @@ accepted for compatibility but do not change code generation.
 
 ## Current platform limitations
 
-- Linux shared libraries, PIE executables, and PIC code-generation mode are not
-  implemented.
 - System V stack-passed aggregates requiring more than 16-byte alignment are
   not supported and produce an error.
 - macOS arm64 is not an implemented target.
