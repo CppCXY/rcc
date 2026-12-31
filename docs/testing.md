@@ -60,8 +60,9 @@ compiles, links, and runs generated programs. Coverage includes:
 
 Because these tests link with the MSVC toolchain and execute Windows
 executables, they do not run on Linux. The Ubuntu CI job in `ci.yml` runs the
-unit tests; the separate OSS Tests workflow builds and runs upstream Lua on
-Linux, exercising the Linux compiler, linker, and generated executable there.
+unit tests; the separate OSS Tests workflow builds and runs upstream Lua and
+zlib on Linux, exercising the Linux compiler, linker, and generated executables
+there.
 
 ## OSS ecosystem tests
 
@@ -70,7 +71,7 @@ projects with rcc and run the projects' own tests. The main entry point and
 shared helpers are described in [OSS ecosystem tests](../oss_test/README.md).
 
 ```sh
-# all registered suites (currently Lua)
+# all registered suites (currently Lua and zlib)
 python3 oss_test/run.py
 
 # list available suites
@@ -78,6 +79,7 @@ python3 oss_test/run.py --list
 
 # one suite, using an already built compiler
 python3 oss_test/run.py lua --rcc target/release/rcc
+python3 oss_test/run.py zlib --rcc target/release/rcc
 
 # unit tests for the runner and shared download/verification library
 python3 -m unittest discover -s oss_test/tests -t . -v

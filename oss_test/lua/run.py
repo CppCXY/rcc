@@ -250,7 +250,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--work-dir",
         metavar="PATH",
-        help="cache, build, and log directory (default: <repo>/target/oss_test/lua)",
+        help="cache and build directory (default: <repo>/target/oss_test/lua)",
     )
     parser.add_argument(
         "--clean",

@@ -26,6 +26,7 @@ class CommandLineTests(unittest.TestCase):
             )
             self.assertEqual(completed.returncode, 0, completed.stdout)
             self.assertIn("lua", completed.stdout)
+            self.assertIn("zlib", completed.stdout)
 
 
 if __name__ == "__main__":

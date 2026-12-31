@@ -1,9 +1,9 @@
 # OSS ecosystem tests
 
 This directory contains optional ecosystem tests that build open-source C
-projects with rcc and run their own test suites. Lua is the first suite; the
-runner is structured so that more projects can be added without duplicating
-download, extraction, output streaming, or compiler-build code.
+projects with rcc and run their own test suites. Lua and zlib are currently
+registered; the runner is structured so that more projects can be added without
+duplicating download, extraction, output streaming, or compiler-build code.
 
 ## Quick start
 
@@ -14,6 +14,7 @@ python3 oss_test/run.py
 python3 -m oss_test
 python3 oss_test/run.py --list
 python3 oss_test/run.py lua --lua-version 5.5.1
+python3 oss_test/run.py zlib --zlib-version 1.4
 python3 oss_test/run.py --rcc target/release/rcc
 ```
 
@@ -23,11 +24,12 @@ checkout once with `cargo build --release --locked` and passes that compiler to
 each suite.
 
 The default base work directory is `target/oss_test`; each suite uses a
-subdirectory named after itself. The Lua suite therefore defaults to
-`target/oss_test/lua`, the same directory used by its standalone runner.
-Downloads, extracted sources, and built test programs are cached there. Every
-download is pinned to a SHA-256 checksum. Build and test output is streamed
-directly to stdout; no log files are written.
+subdirectory named after itself. The Lua and zlib suites therefore default to
+`target/oss_test/lua` and `target/oss_test/zlib`, the same directories used by
+their standalone runners. Downloads and extracted sources are cached there;
+build outputs are recreated for each run. Every download is pinned to a
+SHA-256 checksum. Build and test output is streamed directly to stdout; no log
+files are written.
 
 ## Output and timing
 
@@ -35,7 +37,8 @@ Each build or test command is printed with its full combined stdout/stderr as
 it runs. The runner also prints stage durations: `rcc build time`, per-suite
 build and test times, and the overall `Total time`. Lua reports its own
 `Lua build time`, `Lua test time`, and `Lua total time`, including the complete
-upstream test output.
+upstream test output. zlib reports its build, test, and total suite times along
+with per-program timings for `example`, `minigzip`, and `infcover`.
 
 ## Options
 
@@ -49,8 +52,9 @@ upstream test output.
 | `--timeout SECONDS` | Timeout passed to each suite's test run (default: 600). |
 
 Suite-specific options are registered by the suite module. The Lua suite adds
-`--lua-version`; see [Lua validation](lua/README.md) for its release table and
-scope.
+`--lua-version`, and the zlib suite adds `--zlib-version`; see
+[Lua validation](lua/README.md) and [zlib validation](zlib/README.md) for their
+release tables and scopes.
 
 ## Layout
 
@@ -62,6 +66,8 @@ oss_test/
   tests/             unit tests for the runner and shared library
   lua/               Lua upstream suite
     run.py           Lua-specific suite and standalone CLI
+  zlib/              zlib upstream suite
+    run.py           zlib-specific suite and standalone CLI
 ```
 
 `lib.py` is the shared library for everything that is not specific to one
@@ -89,4 +95,5 @@ upstream project:
 
 The GitHub Actions workflow [OSS Tests](../.github/workflows/oss.yml) runs on
 `ubuntu-latest` only. It runs the Python unit tests for the runner and then
-executes `python3 oss_test/run.py`, which currently exercises Lua on Linux.
+executes `python3 oss_test/run.py`, which currently exercises Lua and zlib on
+Linux.

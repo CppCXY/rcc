@@ -16,6 +16,7 @@ if __package__ in (None, ""):
 
 from oss_test import lib
 from oss_test.lua import run as lua_run
+from oss_test.zlib import run as zlib_run
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Suite:
 # run_suite(repo_root, rcc, work_dir, args).
 SUITES = [
     Suite(lua_run.NAME, lua_run.DESCRIPTION, lua_run),
+    Suite(zlib_run.NAME, zlib_run.DESCRIPTION, zlib_run),
 ]
 
 
@@ -59,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--work-dir",
         metavar="PATH",
         help=(
-            "base cache, build, and log directory "
+            "base cache and build directory "
             "(default: <repo>/target/oss_test); each suite uses a subdirectory"
         ),
     )
