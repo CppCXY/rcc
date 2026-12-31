@@ -183,3 +183,17 @@ artifacts:
 | `windows-latest` | `x86_64-pc-windows-msvc` | `rcc-windows-x64` | `target/x86_64-pc-windows-msvc/release/rcc.exe` |
 
 The workflow uploads build artifacts; it does not create a GitHub Release.
+
+### Publish workflow
+
+[.github/workflows/publish.yml](../.github/workflows/publish.yml) runs on pushes
+of `v*` tags. It verifies that the tag is `v` followed by the package version
+in `Cargo.toml`, requires the repository secret `CARGO_REGISTRY_TOKEN`, runs
+`cargo test --locked`, and then publishes with `cargo publish --locked`. The
+published package is named `rcc-rs` and installs an executable named `rcc`.
+
+Before the first release, create a crates.io API token with publish permission
+and add it as the `CARGO_REGISTRY_TOKEN` repository secret. Crate versions are
+immutable: bump the `Cargo.toml` version, commit it, push a tag such as
+`v0.1.0`, and let the workflow publish that exact tag. The workflow does not
+create a GitHub Release.
