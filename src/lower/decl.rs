@@ -7,7 +7,7 @@ use super::support::{
 use super::{
     FunctionState, GlobalId, LocalStorage, Lowerer, Scope, StmtKind, StorageSpec, Symbol, Tok,
     all_tokens, child, children, direct_tokens, identifier, is_calling_convention, is_kind,
-    is_trivia, offset,
+    is_trivia, offset, single_child,
 };
 use crate::ir::types::{Field, FunctionType, Qualifiers, RecordId, TypeId, TypeKind};
 use crate::ir::{ExprId, Function, FunctionId, Global, Local};
@@ -160,6 +160,9 @@ impl Lowerer<'_> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "missing typedef type"))?;
         let (base, storage) = self.parse_specifiers(&specs)?;
+        if storage.is_auto {
+            return Err(self.error(node, "__auto_type cannot be used in a typedef"));
+        }
         if storage.align.is_some() || storage.is_thread_local {
             return Err(self.error(
                 node,
@@ -231,6 +234,9 @@ impl Lowerer<'_> {
         }
 
         if let Some(body) = body {
+            if storage.is_auto {
+                return Err(self.error(node, "__auto_type cannot be applied to a function"));
+            }
             if storage.is_thread_local {
                 return Err(self.error(node, "_Thread_local cannot be applied to a function"));
             }
@@ -292,6 +298,44 @@ impl Lowerer<'_> {
             let (name, ty) = self.declarator_type(&declarator, base)?;
             let name = name.ok_or_else(|| self.error(&declarator, "declaration needs a name"))?;
             let initializer = child(&init, K::Initializer);
+            let mut ty = ty;
+            if storage.is_auto {
+                if ty != base {
+                    return Err(self.error(
+                        &declarator,
+                        "__auto_type requires a plain identifier as declarator",
+                    ));
+                }
+                let initializer_node = initializer.as_ref().ok_or_else(|| {
+                    self.error(&init, "__auto_type variable requires an initializer")
+                })?;
+                let value_node = single_child(initializer_node)
+                    .ok_or_else(|| self.error(initializer_node, "invalid initializer"))?;
+                if is_kind(&value_node, K::InitListExpr) {
+                    return Err(self.error(
+                        &value_node,
+                        "__auto_type requires an expression initializer",
+                    ));
+                }
+                let value = self.expression(&value_node)?;
+                let value = self.rvalue(value);
+                let inferred = self.program.types.without_qualifiers(self.ty_of(value));
+                if self.program.types.is_void(inferred) {
+                    return Err(self.error(&value_node, "__auto_type cannot deduce void"));
+                }
+                ty = self.program.types.qualified(inferred, storage.qualifiers);
+                if self.program.types.qualifiers(ty).is_atomic
+                    && !(self.program.types.is_integer(ty)
+                        || self.program.types.is_pointer(ty)
+                        || self.program.types.is_float(ty)
+                        || self.is_atomic_flag_record(ty))
+                {
+                    return Err(self.error(
+                        &value_node,
+                        "_Atomic is only supported for scalar types or the atomic_flag record type",
+                    ));
+                }
+            }
             if self.program.types.is_function(ty) {
                 if storage.is_thread_local {
                     return Err(
@@ -686,6 +730,32 @@ impl Lowerer<'_> {
             let node = element.as_node().expect("element is node or token").clone();
             match node.kind() {
                 CppKind::Syntax(K::BuiltinType) => {
+                    if direct_tokens(&node).any(|token| {
+                        token.kind() == CppKind::Token(Tok::AutoKeyword)
+                            && token.text() == "__auto_type"
+                    }) {
+                        if storage.is_auto {
+                            return Err(self.error(&node, "duplicate __auto_type specifier"));
+                        }
+                        if child(&node, K::TypeId).is_some() {
+                            return Err(self.error(&node, "malformed __auto_type specifier"));
+                        }
+                        storage.is_auto = true;
+                        continue;
+                    }
+                    if direct_tokens(&node)
+                        .any(|token| token.kind() == CppKind::Token(Tok::DecltypeKeyword))
+                    {
+                        if explicit.is_some() || !builtins.is_empty() {
+                            return Err(self.error(
+                                &node,
+                                "typeof cannot be combined with another type specifier",
+                            ));
+                        }
+                        explicit = Some(self.typeof_specifier(&node)?);
+                        tag_kind = None;
+                        continue;
+                    }
                     let tokens: Vec<_> = all_tokens(&node)
                         .filter(|token| !is_trivia(token))
                         .collect();
@@ -833,21 +903,31 @@ impl Lowerer<'_> {
         if storage.is_static && storage.is_extern {
             return Err(self.error(specs, "conflicting storage classes"));
         }
-        let mut ty = if let Some(ty) = explicit {
+        let mut ty = if storage.is_auto {
+            if explicit.is_some() || !builtins.is_empty() || tag_kind.is_some() {
+                return Err(self.error(specs, "__auto_type cannot be combined with another type"));
+            }
+            self.int_ty()
+        } else if let Some(ty) = explicit {
             ty
         } else {
             builtin_type(&mut self.program.types, &builtins)
                 .ok_or_else(|| self.error(specs, "missing or unsupported type specifier"))?
         };
-        if !storage.qualifiers.is_empty() {
+        if !storage.is_auto && !storage.qualifiers.is_empty() {
             ty = self.program.types.qualified(ty, storage.qualifiers);
         }
-        if self.program.types.qualifiers(ty).is_atomic
+        if !storage.is_auto
+            && self.program.types.qualifiers(ty).is_atomic
             && !(self.program.types.is_integer(ty)
                 || self.program.types.is_pointer(ty)
-                || self.program.types.is_float(ty))
+                || self.program.types.is_float(ty)
+                || self.is_atomic_flag_record(ty))
         {
-            return Err(self.error(specs, "_Atomic is only supported for scalar types"));
+            return Err(self.error(
+                specs,
+                "_Atomic is only supported for scalar types or the atomic_flag record type",
+            ));
         }
         if storage.is_thread_local && self.program.types.is_function(ty) {
             return Err(self.error(specs, "_Thread_local cannot be applied to a function"));
@@ -861,7 +941,7 @@ impl Lowerer<'_> {
             if align > 16 {
                 return Err(self.error(specs, "alignment greater than 16 is not supported"));
             }
-            if align < self.program.types.align_of(ty) {
+            if !storage.is_auto && align < self.program.types.align_of(ty) {
                 return Err(self.error(
                     specs,
                     "alignment specifier is weaker than the type's natural alignment",
@@ -872,6 +952,18 @@ impl Lowerer<'_> {
             storage.align = None;
         }
         Ok((ty, storage))
+    }
+
+    fn typeof_specifier(&mut self, node: &CppSyntaxNode) -> Result<TypeId, String> {
+        if let Some(type_id) = child(node, K::TypeId) {
+            return self.abstract_type(&type_id);
+        }
+        let inner = node
+            .children()
+            .next()
+            .ok_or_else(|| self.error(node, "typeof has no type or expression"))?;
+        let expression = self.expression(&inner)?;
+        Ok(self.ty_of(expression))
     }
 
     fn specifier_token(
@@ -1023,6 +1115,12 @@ impl Lowerer<'_> {
             let specs = child(&declaration, K::DeclSpecifierSeq)
                 .ok_or_else(|| self.error(&declaration, "field has no type"))?;
             let (base, storage) = self.parse_specifiers(&specs)?;
+            if storage.is_auto {
+                return Err(self.error(
+                    &declaration,
+                    "__auto_type cannot be applied to a record field",
+                ));
+            }
             if storage.is_static || storage.is_extern || storage.is_typedef {
                 return Err(self.error(&declaration, "invalid storage class on a field"));
             }
@@ -1340,9 +1438,13 @@ impl Lowerer<'_> {
         if self.program.types.qualifiers(ty).is_atomic
             && !(self.program.types.is_integer(ty)
                 || self.program.types.is_pointer(ty)
-                || self.program.types.is_float(ty))
+                || self.program.types.is_float(ty)
+                || self.is_atomic_flag_record(ty))
         {
-            return Err(self.error(node, "_Atomic is only supported for scalar types"));
+            return Err(self.error(
+                node,
+                "_Atomic is only supported for scalar types or the atomic_flag record type",
+            ));
         }
         Ok((name, ty, bounds, functions))
     }
@@ -1536,6 +1638,9 @@ impl Lowerer<'_> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "type has no specifiers"))?;
         let (base, storage) = self.parse_specifiers(&specs)?;
+        if storage.is_auto {
+            return Err(self.error(node, "__auto_type is not a type name"));
+        }
         if storage.is_typedef || storage.is_static || storage.is_extern {
             return Err(self.error(node, "invalid storage class in a type name"));
         }
@@ -1604,6 +1709,9 @@ impl Lowerer<'_> {
             let specs = child(parameter, K::DeclSpecifierSeq)
                 .ok_or_else(|| self.error(parameter, "parameter has no type"))?;
             let (base, storage) = self.parse_specifiers(&specs)?;
+            if storage.is_auto {
+                return Err(self.error(parameter, "__auto_type cannot be applied to a parameter"));
+            }
             if storage.is_static || storage.is_extern || storage.is_typedef {
                 return Err(self.error(parameter, "invalid parameter storage class"));
             }

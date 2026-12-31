@@ -48,6 +48,7 @@ pub fn lower(frontend: &Frontend, platform: &dyn Platform) -> Result<ir::Program
         pending_atomic: false,
         pending_thread_local: false,
         pending_align: None,
+        stmt_expr_counter: 0,
     };
     lowerer.run()?;
     Ok(lowerer.program)
@@ -73,6 +74,8 @@ pub(super) struct StorageSpec {
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
     pub(super) is_thread_local: bool,
+    /// GNU `__auto_type`, whose type is deduced from each initializer.
+    pub(super) is_auto: bool,
     pub(super) align: Option<usize>,
     pub(super) qualifiers: Qualifiers,
 }
@@ -125,6 +128,7 @@ pub(super) struct Lowerer<'a> {
     pub(super) pending_atomic: bool,
     pub(super) pending_thread_local: bool,
     pub(super) pending_align: Option<usize>,
+    pub(super) stmt_expr_counter: usize,
 }
 
 impl Lowerer<'_> {
@@ -182,6 +186,27 @@ impl Lowerer<'_> {
 
     pub(super) fn void_ty(&self) -> TypeId {
         self.program.types.void()
+    }
+
+    /// The standard `atomic_flag` representation used by GCC's header is an
+    /// atomic record with a single one-byte `__val` field. Record atomics are
+    /// otherwise unsupported; accepting this exact shape lets the header's
+    /// flag builtins work without silently treating general atomic records as
+    /// ordinary aggregates.
+    pub(super) fn is_atomic_flag_record(&self, ty: TypeId) -> bool {
+        if !self.program.types.qualifiers(ty).is_atomic {
+            return false;
+        }
+        let crate::ir::types::TypeKind::Struct(record) = self.program.types.kind(ty) else {
+            return false;
+        };
+        let record = &self.program.types.records[*record];
+        let [field] = record.fields.as_slice() else {
+            return false;
+        };
+        field.name.as_deref() == Some("__val")
+            && field.bit_field.is_none()
+            && self.program.types.size_of(field.ty) == Some(1)
     }
 
     pub(super) fn int_ty(&self) -> TypeId {
@@ -254,6 +279,9 @@ pub(super) fn direct_tokens(
 ) -> impl Iterator<Item = cpp_parser::CppSyntaxToken> + '_ {
     node.children_with_tokens()
         .filter_map(|element| element.into_token())
+        .filter(|token| {
+            !(token.kind() == CppKind::Token(Tok::Identifier) && token.text() == "__extension__")
+        })
 }
 
 pub(super) fn all_tokens(

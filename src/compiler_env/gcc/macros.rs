@@ -44,6 +44,7 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
     for (name, value) in COMPILER_MACROS {
         text(&mut output, name, value);
     }
+    atomic_macros(&mut output, target);
 
     let architecture_macros: &[(&str, &str)] = match target.architecture {
         Architecture::X86_64 => &[
@@ -169,6 +170,9 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
         signed_type(target.pointer_bytes, long),
     );
     text(&mut output, "__WCHAR_TYPE__", target.wchar_type);
+    text(&mut output, "__CHAR8_TYPE__", "unsigned char");
+    text(&mut output, "__CHAR16_TYPE__", "short unsigned int");
+    text(&mut output, "__CHAR32_TYPE__", "unsigned int");
     text(&mut output, "__WINT_TYPE__", target.wint_type);
     text(
         &mut output,
@@ -296,6 +300,46 @@ pub(super) fn predefined_macros(target: &TargetSpec, standard: &str) -> String {
         text(&mut output, name, "char *");
     }
     output
+}
+
+fn atomic_macros(output: &mut String, target: &TargetSpec) {
+    for (name, value) in [
+        ("__ATOMIC_RELAXED", "0"),
+        ("__ATOMIC_CONSUME", "1"),
+        ("__ATOMIC_ACQUIRE", "2"),
+        ("__ATOMIC_RELEASE", "3"),
+        ("__ATOMIC_ACQ_REL", "4"),
+        ("__ATOMIC_SEQ_CST", "5"),
+    ] {
+        text(output, name, value);
+    }
+    if matches!(target.architecture, Architecture::X86_64) {
+        text(output, "__ATOMIC_HLE_ACQUIRE", "65536");
+        text(output, "__ATOMIC_HLE_RELEASE", "131072");
+    }
+    for name in [
+        "__GCC_ATOMIC_BOOL_LOCK_FREE",
+        "__GCC_ATOMIC_CHAR_LOCK_FREE",
+        "__GCC_ATOMIC_CHAR8_T_LOCK_FREE",
+        "__GCC_ATOMIC_CHAR16_T_LOCK_FREE",
+        "__GCC_ATOMIC_CHAR32_T_LOCK_FREE",
+        "__GCC_ATOMIC_WCHAR_T_LOCK_FREE",
+        "__GCC_ATOMIC_SHORT_LOCK_FREE",
+        "__GCC_ATOMIC_INT_LOCK_FREE",
+        "__GCC_ATOMIC_LONG_LOCK_FREE",
+        "__GCC_ATOMIC_LLONG_LOCK_FREE",
+        "__GCC_ATOMIC_POINTER_LOCK_FREE",
+    ] {
+        text(output, name, "2");
+    }
+    text(output, "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL", "1");
+    for size in [1, 2, 4, 8] {
+        text(
+            output,
+            &format!("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_{size}"),
+            "1",
+        );
+    }
 }
 
 fn limits(output: &mut String, target: &TargetSpec, max_int_bytes: u8) {

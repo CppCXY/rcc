@@ -27,7 +27,15 @@ pub enum CStandard {
 
 impl CStandard {
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.strip_prefix("gnu").unwrap_or(text);
+        let text = match text.strip_prefix("gnu") {
+            Some("89" | "90") => "c89",
+            Some("99") => "c99",
+            Some("11") => "c11",
+            Some("17" | "18") => "c17",
+            Some("23" | "2x") => "c23",
+            Some(other) => other,
+            None => text,
+        };
         let text = match text {
             "c90" | "iso9899:1990" => "c89",
             "iso9899:1999" => "c99",
@@ -64,6 +72,34 @@ impl CStandard {
             Self::C17 => features::Standard::C17,
             Self::C23 => features::Standard::C23,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CStandard;
+
+    #[test]
+    fn parses_iso_and_gnu_standard_spellings() {
+        for (spelling, expected) in [
+            ("c89", CStandard::C89),
+            ("gnu89", CStandard::C89),
+            ("gnu90", CStandard::C89),
+            ("c99", CStandard::C99),
+            ("gnu99", CStandard::C99),
+            ("c11", CStandard::C11),
+            ("gnu11", CStandard::C11),
+            ("c17", CStandard::C17),
+            ("gnu17", CStandard::C17),
+            ("gnu18", CStandard::C17),
+            ("c23", CStandard::C23),
+            ("gnu2x", CStandard::C23),
+            ("iso9899:2011", CStandard::C11),
+        ] {
+            assert_eq!(CStandard::parse(spelling), Some(expected), "{spelling}");
+        }
+        assert_eq!(CStandard::parse("gnu"), None);
+        assert_eq!(CStandard::parse("c++17"), None);
     }
 }
 

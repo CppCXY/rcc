@@ -26,6 +26,9 @@ or behave differently from GCC and Clang.
 - `extern`, `static`, block-scope `static` and `extern`, local variable
   declarations, `_Thread_local` objects, and aggregate/array initialization
   with strings, wide strings, and chained designated initializers.
+- GNU `__auto_type` for file-scope and block-scope variable declarations with
+  an initializer (the declarator must be a plain identifier), and
+  `typeof`/`__typeof__` with either a type name or an expression.
 
 ## Expressions
 
@@ -42,6 +45,9 @@ or behave differently from GCC and Clang.
 - C11 `_Generic` selection. The controlling expression is converted as an
   rvalue, the selected association is the only one evaluated, and duplicate
   compatible associations or multiple defaults are rejected.
+- GNU statement expressions `({ ... })`, whose value is the final expression;
+  declarations and nested scopes inside the expression are supported. The
+  `__extension__` marker is accepted and ignored.
 
 ## Statements
 
@@ -107,17 +113,30 @@ are propagated through objects, pointers, members, and memory accesses.
   other operations use compare-exchange loops. Atomic `float` and `double`
   objects support arithmetic compound assignments and increment/decrement, and
   `_Atomic _Bool` supports increment/decrement and compound assignment. Atomic
-  aggregates, atomic bit-fields, and atomic `long double` are rejected with an
-  explicit diagnostic. Atomic builtins used by the Windows C11 `stdatomic.h`
-  wrappers are supported for `__c11_atomic_init`, load, store, exchange,
-  weak/strong compare-exchange, and the fetch operations. The scalar GCC forms
+  bit-fields and atomic `long double` are rejected with an explicit diagnostic.
+  `_Atomic` record declarations are accepted only for the GCC `atomic_flag`
+  representation (a single one-byte `__val` field); its flag builtins work, but
+  direct member access, assignment, passing, returning, and copy-initializing
+  atomic records by value are rejected. Atomic builtins used by the Windows
+  C11 `stdatomic.h` wrappers are
+  supported for `__c11_atomic_init`, load, store, exchange, weak/strong
+  compare-exchange, and the fetch operations. The scalar GCC forms
   `__atomic_load_n`, `__atomic_store_n`, `__atomic_exchange_n`,
   `__atomic_compare_exchange_n`, `__atomic_fetch_*`, and the legacy
-  `__sync_fetch_and_*` operations are also supported. Memory-order arguments are
-  validated but every operation uses sequentially consistent access. Generic GCC
-  forms that pass value and result pointers, atomic fences, lock-free queries,
-  `__sync_*` compare-exchange operations, and the GNU statement-expression
-  wrappers in GCC's `stdatomic.h` are not implemented.
+  `__sync_fetch_and_*` operations are supported. The generic GCC forms
+  `__atomic_load`, `__atomic_store`, `__atomic_exchange`, and
+  `__atomic_compare_exchange` take value and result pointers. Fences
+  (`__atomic_thread_fence`, `__atomic_signal_fence`, `__c11_atomic_*_fence`),
+  lock-free queries (`__atomic_is_lock_free`, `__atomic_always_lock_free`),
+  `__atomic_test_and_set`/`__atomic_clear`, and the legacy
+  `__sync_bool_compare_and_swap`, `__sync_val_compare_and_swap`,
+  `__sync_lock_test_and_set`, `__sync_lock_release`, and `__sync_synchronize`
+  operations are also supported. GCC's `stdatomic.h` wrapper macros work with
+  the GNU statement-expression, `__auto_type`, and `typeof` support above.
+  Memory-order arguments are validated, but every operation uses sequentially
+  consistent access; a thread fence emits a full ordering barrier, a signal
+  fence only a compiler barrier, and weak compare-exchange always uses strong
+  semantics.
 - `_Thread_local` objects use the target TLS model on Windows and Linux.
 - `_Alignas` is applied to globals, automatic locals, and record fields. It
   accepts an integer constant expression or a type name, and supports
@@ -147,9 +166,12 @@ The following limits apply to the current implementation:
   without the remaining subscripts) are not supported. Jumping into a VLA
   scope is not diagnosed.
 - **Atomic and thread-local details:** atomic objects are limited to scalar
-  integer, pointer, `float`, and `double` types. Atomic aggregates, atomic
-  bit-fields, and atomic `long double` are not supported. Block-scope
-  `_Thread_local` objects must also be `static` or `extern`.
+  integer, pointer, `float`, and `double` types; the `atomic_flag` record shape
+  is the only accepted atomic record. General atomic aggregates, atomic
+  bit-fields, atomic `long double`, and 16-byte atomic operations are not
+  supported, so lock-free queries report true only for 1, 2, 4, and 8 bytes.
+  The legacy `__sync_*_and_fetch` post-update operations are not implemented.
+  Block-scope `_Thread_local` objects must also be `static` or `extern`.
 - **String encodings:** adjacent string literals with different encodings are
   rejected. In C23 modes `u8` uses an unsigned 8-bit element type rather than a
   distinct `char8_t` type.

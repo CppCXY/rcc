@@ -2486,6 +2486,325 @@ int main(void) {
 }
 
 #[test]
+fn supports_generic_gcc_atomic_builtins_and_sync_operations() {
+    let source = r#"_Static_assert(__ATOMIC_RELAXED == 0, "relaxed order");
+_Static_assert(__ATOMIC_SEQ_CST == 5, "sequence order");
+_Static_assert(__GCC_ATOMIC_INT_LOCK_FREE == 2, "int lock-free");
+_Static_assert(__GCC_ATOMIC_TEST_AND_SET_TRUEVAL == 1, "flag value");
+_Static_assert(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 == 1, "64-bit CAS");
+_Static_assert(__atomic_always_lock_free(sizeof(int), 0), "constant query");
+
+int main(void) {
+    int target = 1;
+    int value = 5;
+    int old = 0;
+    __atomic_store(&target, &value, __ATOMIC_SEQ_CST);
+    if (target != 5)
+        return 1;
+    value = 0;
+    __atomic_load(&target, &value, __ATOMIC_ACQUIRE);
+    if (value != 5)
+        return 2;
+    int next = 9;
+    __atomic_exchange(&target, &next, &old, __ATOMIC_ACQ_REL);
+    if (old != 5 || target != 9)
+        return 3;
+    int expected = 8;
+    int desired = 11;
+    if (__atomic_compare_exchange(&target, &expected, &desired, 0,
+                                  __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+        return 4;
+    if (expected != 9)
+        return 5;
+    expected = 9;
+    if (!__atomic_compare_exchange(&target, &expected, &desired, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+        return 6;
+    if (target != 11)
+        return 7;
+
+    _Atomic double real_target = 1.25;
+    double real_next = 2.5;
+    double real_old = 0.0;
+    __atomic_exchange(&real_target, &real_next, &real_old, __ATOMIC_SEQ_CST);
+    if (real_old != 1.25 || real_target != 2.5)
+        return 8;
+    real_old = 0.0;
+    __atomic_load(&real_target, &real_old, __ATOMIC_ACQUIRE);
+    if (real_old != 2.5)
+        return 9;
+
+    int x = 1;
+    if (!__sync_bool_compare_and_swap(&x, 1, 2, 3, 4))
+        return 10;
+    if (x != 2)
+        return 11;
+    if (__sync_bool_compare_and_swap(&x, 1, 3))
+        return 12;
+    if (__sync_val_compare_and_swap(&x, 2, 4, 5, 6) != 2 || x != 4)
+        return 13;
+    old = __sync_lock_test_and_set(&x, 7, 8);
+    if (old != 4 || x != 7)
+        return 14;
+    __sync_lock_release(&x, 9);
+    if (x != 0)
+        return 15;
+    __sync_synchronize();
+
+    int *pointer = &x;
+    int *expected_pointer = &x;
+    int *null_pointer = 0;
+    if (!__sync_bool_compare_and_swap(&pointer, expected_pointer, null_pointer))
+        return 16;
+    if (pointer != 0)
+        return 17;
+
+    int side = 0;
+    if (!__atomic_is_lock_free(sizeof(int), &side))
+        return 18;
+    if (__atomic_is_lock_free(3, &side))
+        return 19;
+    if (__atomic_is_lock_free(16, &side))
+        return 20;
+    if (__atomic_always_lock_free(16, 0))
+        return 21;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
+
+    unsigned char byte = 0;
+    if (__atomic_test_and_set(&byte, __ATOMIC_SEQ_CST))
+        return 22;
+    if (!__atomic_test_and_set(&byte, __ATOMIC_SEQ_CST))
+        return 23;
+    __atomic_clear(&byte, __ATOMIC_RELEASE);
+    if (__atomic_test_and_set(&byte, __ATOMIC_ACQUIRE))
+        return 24;
+    __atomic_clear(&byte, __ATOMIC_SEQ_CST);
+    return 0;
+}
+"#;
+    for optimized in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("program.c");
+        let executable = directory.path().join("program.exe");
+        std::fs::write(&source_path, source).unwrap();
+        let compiled = if optimized {
+            compile_optimized(&source_path, &executable)
+        } else {
+            compile(&source_path, &executable, false)
+        };
+        success(&compiled);
+        let run = Command::new(executable).output().unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "optimized={optimized}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+#[test]
+fn supports_gnu_stdatomic_wrappers_and_type_inference() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("stdatomic.h"),
+        r#"#ifndef TEST_STDATOMIC_H
+#define TEST_STDATOMIC_H
+
+typedef enum {
+    memory_order_relaxed = __ATOMIC_RELAXED,
+    memory_order_consume = __ATOMIC_CONSUME,
+    memory_order_acquire = __ATOMIC_ACQUIRE,
+    memory_order_release = __ATOMIC_RELEASE,
+    memory_order_acq_rel = __ATOMIC_ACQ_REL,
+    memory_order_seq_cst = __ATOMIC_SEQ_CST
+} memory_order;
+
+typedef _Atomic _Bool atomic_bool;
+typedef _Atomic int atomic_int;
+typedef _Atomic struct { _Bool __val; } atomic_flag;
+
+#define ATOMIC_FLAG_INIT { 0 }
+#define ATOMIC_VAR_INIT(VALUE) (VALUE)
+#define ATOMIC_INT_LOCK_FREE __GCC_ATOMIC_INT_LOCK_FREE
+#define ATOMIC_BOOL_LOCK_FREE __GCC_ATOMIC_BOOL_LOCK_FREE
+
+#define atomic_init(PTR, VAL) atomic_store_explicit(PTR, VAL, __ATOMIC_RELAXED)
+#define atomic_thread_fence(MO) __atomic_thread_fence(MO)
+#define atomic_signal_fence(MO) __atomic_signal_fence(MO)
+#define atomic_is_lock_free(OBJ) __atomic_is_lock_free(sizeof(*(OBJ)), (OBJ))
+#define kill_dependency(Y) __extension__ ({ __auto_type tmp = (Y); tmp; })
+
+#define atomic_store_explicit(PTR, VAL, MO) \
+    __extension__ ({ \
+        __auto_type ptr = (PTR); \
+        __typeof__ ((void)0, *ptr) tmp = (VAL); \
+        __atomic_store(ptr, &tmp, (MO)); \
+    })
+#define atomic_store(PTR, VAL) \
+    atomic_store_explicit(PTR, VAL, __ATOMIC_SEQ_CST)
+
+#define atomic_load_explicit(PTR, MO) \
+    __extension__ ({ \
+        __auto_type ptr = (PTR); \
+        __typeof__ ((void)0, *ptr) tmp; \
+        __atomic_load(ptr, &tmp, (MO)); \
+        tmp; \
+    })
+#define atomic_load(PTR) \
+    atomic_load_explicit(PTR, __ATOMIC_SEQ_CST)
+
+#define atomic_exchange_explicit(PTR, VAL, MO) \
+    __extension__ ({ \
+        __auto_type ptr = (PTR); \
+        __typeof__ ((void)0, *ptr) value = (VAL); \
+        __typeof__ ((void)0, *ptr) old; \
+        __atomic_exchange(ptr, &value, &old, (MO)); \
+        old; \
+    })
+#define atomic_exchange(PTR, VAL) \
+    atomic_exchange_explicit(PTR, VAL, __ATOMIC_SEQ_CST)
+
+#define atomic_compare_exchange_strong_explicit(PTR, EXPECTED, DESIRED, SUC, FAIL) \
+    __extension__ ({ \
+        __auto_type ptr = (PTR); \
+        __typeof__ ((void)0, *ptr) desired = (DESIRED); \
+        __atomic_compare_exchange(ptr, (EXPECTED), &desired, 0, (SUC), (FAIL)); \
+    })
+#define atomic_compare_exchange_strong(PTR, EXPECTED, DESIRED) \
+    atomic_compare_exchange_strong_explicit(PTR, EXPECTED, DESIRED, \
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+
+#define atomic_compare_exchange_weak_explicit(PTR, EXPECTED, DESIRED, SUC, FAIL) \
+    __extension__ ({ \
+        __auto_type ptr = (PTR); \
+        __typeof__ ((void)0, *ptr) desired = (DESIRED); \
+        __atomic_compare_exchange(ptr, (EXPECTED), &desired, 1, (SUC), (FAIL)); \
+    })
+#define atomic_compare_exchange_weak(PTR, EXPECTED, DESIRED) \
+    atomic_compare_exchange_weak_explicit(PTR, EXPECTED, DESIRED, \
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+
+#define atomic_fetch_add_explicit(PTR, VAL, MO) \
+    __atomic_fetch_add((PTR), (VAL), (MO))
+#define atomic_fetch_add(PTR, VAL) \
+    atomic_fetch_add_explicit(PTR, VAL, __ATOMIC_SEQ_CST)
+
+#define atomic_flag_test_and_set(PTR) \
+    __atomic_test_and_set((PTR), __ATOMIC_SEQ_CST)
+#define atomic_flag_test_and_set_explicit(PTR, MO) \
+    __atomic_test_and_set((PTR), (MO))
+#define atomic_flag_clear(PTR) __atomic_clear((PTR), __ATOMIC_SEQ_CST)
+#define atomic_flag_clear_explicit(PTR, MO) __atomic_clear((PTR), (MO))
+
+#endif
+"#,
+    )
+    .unwrap();
+    let source = directory.path().join("program.c");
+    std::fs::write(
+        &source,
+        r#"#include "stdatomic.h"
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "int lock-free");
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "bool lock-free");
+
+__auto_type global_inferred = 5;
+static __auto_type module_static = 6;
+
+int main(void) {
+    atomic_int x;
+    atomic_init(&x, 1);
+    if (atomic_load(&x) != 1)
+        return 1;
+    atomic_store(&x, 5);
+    if (atomic_load(&x) != 5)
+        return 2;
+    if (atomic_fetch_add_explicit(&x, 2, memory_order_acq_rel) != 5 ||
+        atomic_load(&x) != 7)
+        return 3;
+    if (atomic_exchange(&x, 42) != 7 || atomic_load(&x) != 42)
+        return 4;
+    int expected = 42;
+    if (!atomic_compare_exchange_strong(&x, &expected, 50) ||
+        atomic_load(&x) != 50)
+        return 5;
+    expected = 49;
+    if (atomic_compare_exchange_weak(&x, &expected, 60) ||
+        expected != 50 || atomic_load(&x) != 50)
+        return 6;
+    expected = 50;
+    if (!atomic_compare_exchange_weak_explicit(&x, &expected, 70,
+                                                memory_order_acq_rel,
+                                                memory_order_acquire) ||
+        atomic_load(&x) != 70)
+        return 7;
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_signal_fence(memory_order_acquire);
+    if (kill_dependency(2) != 2)
+        return 8;
+
+    atomic_flag flag = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&flag))
+        return 9;
+    if (!atomic_flag_test_and_set_explicit(&flag, memory_order_acquire))
+        return 10;
+    atomic_flag_clear(&flag);
+    if (atomic_flag_test_and_set(&flag))
+        return 11;
+    atomic_flag_clear_explicit(&flag, memory_order_release);
+    if (!atomic_is_lock_free(&x))
+        return 12;
+
+    __auto_type inferred = 3;
+    const __auto_type inferred_const = 4;
+    typedef __typeof__(inferred) inferred_type;
+    inferred_type typed = inferred + inferred_const;
+    __auto_type answer = __extension__ ({ int tmp = typed; tmp + 6; });
+    if (answer != 13)
+        return 13;
+    int array[2] = { 1, 2 };
+    __auto_type decayed = array;
+    if (sizeof(decayed) != sizeof(int *) || decayed[1] != 2)
+        return 14;
+    int plus = 1 + __extension__ ({ 2; });
+    if (plus != 3)
+        return 15;
+    if (global_inferred + module_static != 11)
+        return 16;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    for optimized in [false, true] {
+        let executable = directory.path().join(format!("program-{optimized}.exe"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rcc"));
+        if optimized {
+            command.arg("-O2");
+        }
+        command
+            .arg("-I")
+            .arg(directory.path())
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable);
+        let compiled = command.output().expect("run rcc");
+        success(&compiled);
+        let run = Command::new(executable).output().unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "optimized={optimized}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+#[test]
 fn applies_alignas_to_globals_locals_and_record_fields() {
     let run = compile_and_run_source(
         r#"#include <stddef.h>
@@ -2692,8 +3011,68 @@ fn rejects_invalid_uses_of_the_added_syntax() {
             "wide character literal must contain exactly one character",
         ),
         (
+            "_Atomic void *value; int main(void) { return 0; }\n",
+            "_Atomic is only supported for scalar types or the atomic_flag record type",
+        ),
+        (
             "struct S { int x; }; _Atomic struct S value; int main(void) { return 0; }\n",
-            "_Atomic is only supported for scalar types",
+            "_Atomic is only supported for scalar types or the atomic_flag record type",
+        ),
+        (
+            "struct Flag { _Bool __val; }; int main(void) { _Atomic struct Flag flag = { 0 }; return flag.__val; }\n",
+            "direct member access to an atomic record is not supported",
+        ),
+        (
+            "struct Flag { _Bool __val; }; int main(void) { _Atomic struct Flag a = { 0 }; _Atomic struct Flag b = { 0 }; a = b; return 0; }\n",
+            "assignment to an atomic record is not supported",
+        ),
+        (
+            "int main(void) { __auto_type value; return 0; }\n",
+            "__auto_type variable requires an initializer",
+        ),
+        (
+            "int main(void) { __auto_type *value = 0; return 0; }\n",
+            "__auto_type requires a plain identifier as declarator",
+        ),
+        (
+            "typedef __auto_type value; int main(void) { return 0; }\n",
+            "__auto_type cannot be used in a typedef",
+        ),
+        (
+            "int function(__auto_type value) { return value; } int main(void) { return 0; }\n",
+            "__auto_type cannot be applied to a parameter",
+        ),
+        (
+            "struct S { __auto_type value; }; int main(void) { return 0; }\n",
+            "__auto_type cannot be applied to a record field",
+        ),
+        (
+            "int main(void) { __auto_type value = { 1 }; return value; }\n",
+            "__auto_type requires an expression initializer",
+        ),
+        (
+            "int main(void) { return __atomic_is_lock_free(\"bad\", 0); }\n",
+            "__atomic_is_lock_free expects an integer size",
+        ),
+        (
+            "int main(void) { int n = 4; return __atomic_always_lock_free(n, 0); }\n",
+            "not a constant expression",
+        ),
+        (
+            "int main(void) { int value = 1; return __atomic_test_and_set(&value, 0); }\n",
+            "requires a pointer to a one-byte object",
+        ),
+        (
+            "int main(void) { double value = 1.0; return __sync_bool_compare_and_swap(&value, 1.0, 2.0); }\n",
+            "requires an integer or pointer object",
+        ),
+        (
+            "int main(void) { int value = 1; return __sync_lock_test_and_set(&value); }\n",
+            "expects at least 2 arguments",
+        ),
+        (
+            "int main(void) { int value = ({ (void)1; }); return value; }\n",
+            "incompatible types: expected int, found void",
         ),
         (
             "int main(void) { return __atomic_load_n(1, 0); }\n",

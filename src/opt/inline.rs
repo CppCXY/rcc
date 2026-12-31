@@ -349,6 +349,12 @@ impl<'a> Scan<'a> {
                     self.expression(expected);
                 }
             }
+            ExprKind::AtomicFence { .. } => {}
+            ExprKind::AtomicLockFree { size, pointer } => {
+                self.expression(size);
+                self.expression(pointer);
+            }
+            ExprKind::StmtExpr { .. } => self.valid = false,
             ExprKind::VaStart { .. }
             | ExprKind::VaArg { .. }
             | ExprKind::VaEnd { .. }
@@ -822,6 +828,23 @@ impl Inliner<'_> {
                     )
                 }
             }
+            ExprKind::AtomicFence { .. } | ExprKind::StmtExpr { .. } => Ok(id),
+            ExprKind::AtomicLockFree { size, pointer } => {
+                let new_size = self.rewrite_expression(size, prefix)?;
+                let new_pointer = self.rewrite_expression(pointer, prefix)?;
+                if new_size == size && new_pointer == pointer {
+                    Ok(id)
+                } else {
+                    self.push_expr(
+                        ExprKind::AtomicLockFree {
+                            size: new_size,
+                            pointer: new_pointer,
+                        },
+                        ty,
+                        offset,
+                    )
+                }
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Local(_)
@@ -1142,6 +1165,16 @@ impl Inliner<'_> {
                     None => None,
                 },
             },
+            ExprKind::AtomicFence { signal } => ExprKind::AtomicFence { signal },
+            ExprKind::AtomicLockFree { size, pointer } => ExprKind::AtomicLockFree {
+                size: self.clone_expression(context, size)?,
+                pointer: self.clone_expression(context, pointer)?,
+            },
+            ExprKind::StmtExpr { .. } => {
+                return Err(format!(
+                    "cannot inline function containing statement expression at offset {offset}"
+                ));
+            }
             ExprKind::LabelAddress(_)
             | ExprKind::VaStart { .. }
             | ExprKind::VaArg { .. }

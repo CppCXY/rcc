@@ -799,6 +799,44 @@ impl Emitter<'_, '_> {
             hir::AtomicBuiltinOp::CompareExchange => {
                 self.eval_atomic_compare_exchange(address, value_ty, value, expected, at)
             }
+            hir::AtomicBuiltinOp::CompareSwapBool | hir::AtomicBuiltinOp::CompareSwapValue => {
+                let desired = value.ok_or_else(|| {
+                    self.frontend
+                        .error(at, "atomic compare-and-swap is missing a desired value")
+                })?;
+                let expected = expected.ok_or_else(|| {
+                    self.frontend
+                        .error(at, "atomic compare-and-swap is missing an expected value")
+                })?;
+                let desired = self.eval_scalar(desired)?;
+                let expected = self.eval_scalar(expected)?;
+                let ir_ty = self.ir_type(value_ty)?;
+                let storage_ty = self.atomic_storage_type(ir_ty)?;
+                let expected_bits = if storage_ty == ir_ty {
+                    expected
+                } else {
+                    self.builder.ins().bitcast(storage_ty, flags, expected)
+                };
+                let desired_bits = if storage_ty == ir_ty {
+                    desired
+                } else {
+                    self.builder.ins().bitcast(storage_ty, flags, desired)
+                };
+                let observed =
+                    self.builder
+                        .ins()
+                        .atomic_cas(flags, address, expected_bits, desired_bits);
+                if op == hir::AtomicBuiltinOp::CompareSwapBool {
+                    Ok(self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::Equal, observed, expected_bits))
+                } else if storage_ty == ir_ty {
+                    Ok(observed)
+                } else {
+                    Ok(self.builder.ins().bitcast(ir_ty, flags, observed))
+                }
+            }
             hir::AtomicBuiltinOp::FetchAdd
             | hir::AtomicBuiltinOp::FetchSub
             | hir::AtomicBuiltinOp::FetchAnd
@@ -833,6 +871,31 @@ impl Emitter<'_, '_> {
                     .atomic_rmw(ir_ty, flags, rmw_op, address, operand))
             }
         }
+    }
+
+    pub(super) fn emit_atomic_fence(&mut self, signal: bool) -> Result<(), String> {
+        if signal {
+            // A signal fence only constrains source/compiler reordering. A
+            // volatile private stack access is a compiler barrier but emits no
+            // hardware fence instruction.
+            let flags = self.mem_flags.with_volatile(true);
+            let (_, address) = self.temp_slot(8, 8)?;
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.ins().store(flags, zero, address, 0);
+            return Ok(());
+        }
+        // x86-64 has no portable fence instruction in Cranelift IR. A locked
+        // read-modify-write on a private stack word has full fence semantics
+        // without touching shared data.
+        let flags = self.mem_flags;
+        let (_, address) = self.temp_slot(8, 8)?;
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().store(flags, zero, address, 0);
+        let _ =
+            self.builder
+                .ins()
+                .atomic_rmw(types::I64, flags, ir::AtomicRmwOp::Add, address, zero);
+        Ok(())
     }
 
     fn eval_atomic_compare_exchange(

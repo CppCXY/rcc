@@ -228,6 +228,11 @@ pub enum AtomicBuiltinOp {
     Store,
     Exchange,
     CompareExchange,
+    /// One-shot compare-and-swap returning a Boolean without updating an
+    /// expected-value object.
+    CompareSwapBool,
+    /// One-shot compare-and-swap returning the observed old value.
+    CompareSwapValue,
     FetchAdd,
     FetchSub,
     FetchAnd,
@@ -307,6 +312,23 @@ pub enum ExprKind {
         pointer: ExprId,
         value: Option<ExprId>,
         expected: Option<ExprId>,
+    },
+    /// A memory fence. Signal fences only restrict compiler reordering;
+    /// thread fences also emit hardware ordering.
+    AtomicFence {
+        signal: bool,
+    },
+    /// `__atomic_is_lock_free`: evaluate the size and pointer once and test
+    /// whether an atomic of that size is supported without a library call.
+    AtomicLockFree {
+        size: ExprId,
+        pointer: ExprId,
+    },
+    /// A GNU statement expression. `block` evaluates the statements and
+    /// stores the final value, if any, in the temporary named by `value`.
+    StmtExpr {
+        block: StmtId,
+        value: Option<ExprId>,
     },
     /// Initialize a va_list object from the current variadic function frame.
     /// `list` is the address of the va_list object.

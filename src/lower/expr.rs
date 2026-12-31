@@ -34,6 +34,9 @@ impl Lowerer<'_> {
             CppKind::Syntax(K::LiteralExpr) => self.literal_expression(node),
             CppKind::Syntax(K::IdentifierExpr) => self.identifier_expression(node),
             CppKind::Syntax(K::ParenExpr) => {
+                if let Some(compound) = child(node, K::CompoundStat) {
+                    return self.statement_expression(node, &compound);
+                }
                 let inner = single_child(node)
                     .ok_or_else(|| self.error(node, "invalid parenthesized expression"))?;
                 self.expression(&inner)
@@ -563,6 +566,14 @@ impl Lowerer<'_> {
             if self.program.types.qualifiers(target_ty).is_const {
                 return Err(self.error(&left_node, "assignment of read-only location"));
             }
+            if self.program.types.is_record(target_ty)
+                && self.program.types.qualifiers(target_ty).is_atomic
+            {
+                return Err(self.error(
+                    &left_node,
+                    "assignment to an atomic record is not supported",
+                ));
+            }
             let value = self.expression(&right_node)?;
             let value = self.rvalue(value);
             let value = self.convert_assignment(value, target_ty, &right_node)?;
@@ -585,6 +596,14 @@ impl Lowerer<'_> {
             let target_ty = self.ty_of(target);
             if self.program.types.qualifiers(target_ty).is_const {
                 return Err(self.error(&left_node, "assignment of read-only location"));
+            }
+            if self.program.types.is_record(target_ty)
+                && self.program.types.qualifiers(target_ty).is_atomic
+            {
+                return Err(self.error(
+                    &left_node,
+                    "assignment to an atomic record is not supported",
+                ));
             }
             let value = self.expression(&right_node)?;
             let value = self.rvalue(value);
@@ -1288,6 +1307,12 @@ impl Lowerer<'_> {
         for (index, argument) in arguments.iter().enumerate() {
             let value = self.expression(argument)?;
             let value = self.rvalue(value);
+            let value_ty = self.ty_of(value);
+            if self.program.types.is_record(value_ty)
+                && self.program.types.qualifiers(value_ty).is_atomic
+            {
+                return Err(self.error(argument, "atomic record values cannot be passed by value"));
+            }
             if let Some(expected) = function_type.parameters.get(index) {
                 lowered.push(self.convert_assignment(value, *expected, argument)?);
             } else {
@@ -1827,6 +1852,7 @@ impl Lowerer<'_> {
                     self.atomic_order(&arguments[3], name)?;
                     self.atomic_order(&arguments[4], name)?;
                 } else {
+                    self.atomic_weak(&arguments[3], name)?;
                     self.atomic_order(&arguments[4], name)?;
                     self.atomic_order(&arguments[5], name)?;
                 }
@@ -1838,6 +1864,266 @@ impl Lowerer<'_> {
                     Some(expected),
                     at,
                 ))
+            }
+            "__atomic_load" => {
+                self.atomic_arity(name, arguments, 3, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let ret = self.atomic_expected_pointer(&arguments[1], value_ty, name)?;
+                self.atomic_order(&arguments[2], name)?;
+                let load =
+                    self.atomic_node(AtomicBuiltinOp::Load, value_ty, pointer, None, None, at);
+                let target = self.dereference(ret, at)?;
+                let target_ty = self.ty_of(target);
+                let assignment = self.add_expr(
+                    ExprKind::Assign {
+                        op: None,
+                        op_ty: target_ty,
+                        target,
+                        value: load,
+                    },
+                    target_ty,
+                    at,
+                );
+                Ok(self.atomic_void(assignment, at))
+            }
+            "__atomic_store" => {
+                self.atomic_arity(name, arguments, 3, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let value_pointer = self.atomic_expected_pointer(&arguments[1], value_ty, name)?;
+                let value_lvalue = self.dereference(value_pointer, at)?;
+                let value = self.rvalue(value_lvalue);
+                let value = self.convert_assignment(value, value_ty, &arguments[1])?;
+                self.atomic_order(&arguments[2], name)?;
+                let store = self.atomic_node(
+                    AtomicBuiltinOp::Store,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                );
+                Ok(self.atomic_void(store, at))
+            }
+            "__atomic_exchange" => {
+                self.atomic_arity(name, arguments, 4, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let value_pointer = self.atomic_expected_pointer(&arguments[1], value_ty, name)?;
+                let ret = self.atomic_expected_pointer(&arguments[2], value_ty, name)?;
+                let value_lvalue = self.dereference(value_pointer, at)?;
+                let value = self.rvalue(value_lvalue);
+                let value = self.convert_assignment(value, value_ty, &arguments[1])?;
+                self.atomic_order(&arguments[3], name)?;
+                let exchange = self.atomic_node(
+                    AtomicBuiltinOp::Exchange,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                );
+                let target = self.dereference(ret, at)?;
+                let target_ty = self.ty_of(target);
+                let assignment = self.add_expr(
+                    ExprKind::Assign {
+                        op: None,
+                        op_ty: target_ty,
+                        target,
+                        value: exchange,
+                    },
+                    target_ty,
+                    at,
+                );
+                Ok(self.atomic_void(assignment, at))
+            }
+            "__atomic_compare_exchange" => {
+                self.atomic_arity(name, arguments, 6, node)?;
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                let expected = self.atomic_expected_pointer(&arguments[1], value_ty, name)?;
+                let desired_pointer =
+                    self.atomic_expected_pointer(&arguments[2], value_ty, name)?;
+                let desired_lvalue = self.dereference(desired_pointer, at)?;
+                let desired = self.rvalue(desired_lvalue);
+                let desired = self.convert_assignment(desired, value_ty, &arguments[2])?;
+                self.atomic_weak(&arguments[3], name)?;
+                self.atomic_order(&arguments[4], name)?;
+                self.atomic_order(&arguments[5], name)?;
+                Ok(self.atomic_node(
+                    AtomicBuiltinOp::CompareExchange,
+                    value_ty,
+                    pointer,
+                    Some(desired),
+                    Some(expected),
+                    at,
+                ))
+            }
+            "__atomic_thread_fence" | "__c11_atomic_thread_fence" => {
+                self.atomic_arity(name, arguments, 1, node)?;
+                self.atomic_order(&arguments[0], name)?;
+                let ty = self.void_ty();
+                Ok(self.add_expr(ExprKind::AtomicFence { signal: false }, ty, at))
+            }
+            "__atomic_signal_fence" | "__c11_atomic_signal_fence" => {
+                self.atomic_arity(name, arguments, 1, node)?;
+                self.atomic_order(&arguments[0], name)?;
+                let ty = self.void_ty();
+                Ok(self.add_expr(ExprKind::AtomicFence { signal: true }, ty, at))
+            }
+            "__sync_synchronize" => {
+                self.atomic_arity(name, arguments, 0, node)?;
+                let ty = self.void_ty();
+                Ok(self.add_expr(ExprKind::AtomicFence { signal: false }, ty, at))
+            }
+            "__atomic_always_lock_free" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let size_expression = self.expression(&arguments[0])?;
+                let size = self.const_int(size_expression)?;
+                let pointer = self.expression(&arguments[1])?;
+                let pointer = self.rvalue(pointer);
+                let pointer_ty = self.ty_of(pointer);
+                if !(self.program.types.is_pointer(pointer_ty)
+                    || self.program.types.is_integer(pointer_ty))
+                {
+                    return Err(
+                        self.error(&arguments[1], format!("{name} expects a pointer argument"))
+                    );
+                }
+                let lock_free = matches!(size, 1 | 2 | 4 | 8);
+                let bool_ty = self.program.types.primitive(TypeKind::Bool);
+                Ok(self.add_expr(ExprKind::Int(i128::from(lock_free)), bool_ty, at))
+            }
+            "__atomic_is_lock_free" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let size = self.expression(&arguments[0])?;
+                let size = self.rvalue(size);
+                if !self.program.types.is_integer(self.ty_of(size)) {
+                    return Err(
+                        self.error(&arguments[0], format!("{name} expects an integer size"))
+                    );
+                }
+                let size_t = self.program.types.size_type();
+                let size = self.convert_assignment(size, size_t, &arguments[0])?;
+                let pointer = self.expression(&arguments[1])?;
+                let pointer = self.rvalue(pointer);
+                let pointer_ty = self.ty_of(pointer);
+                if !(self.program.types.is_pointer(pointer_ty)
+                    || self.program.types.is_integer(pointer_ty))
+                {
+                    return Err(
+                        self.error(&arguments[1], format!("{name} expects a pointer argument"))
+                    );
+                }
+                let pointer = self.cast(pointer, self.void_ty(), offset(&arguments[1]));
+                let bool_ty = self.program.types.primitive(TypeKind::Bool);
+                Ok(self.add_expr(ExprKind::AtomicLockFree { size, pointer }, bool_ty, at))
+            }
+            "__atomic_test_and_set" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let (pointer, byte_ty) = self.atomic_flag_pointer(&arguments[0], name)?;
+                self.atomic_order(&arguments[1], name)?;
+                let one = self.add_expr(ExprKind::Int(1), byte_ty, at);
+                let exchange = self.atomic_node(
+                    AtomicBuiltinOp::Exchange,
+                    byte_ty,
+                    pointer,
+                    Some(one),
+                    None,
+                    at,
+                );
+                let bool_ty = self.program.types.primitive(TypeKind::Bool);
+                Ok(self.cast(exchange, bool_ty, at))
+            }
+            "__atomic_clear" => {
+                self.atomic_arity(name, arguments, 2, node)?;
+                let (pointer, byte_ty) = self.atomic_flag_pointer(&arguments[0], name)?;
+                self.atomic_order(&arguments[1], name)?;
+                let zero = self.add_expr(ExprKind::Int(0), byte_ty, at);
+                let store = self.atomic_node(
+                    AtomicBuiltinOp::Store,
+                    byte_ty,
+                    pointer,
+                    Some(zero),
+                    None,
+                    at,
+                );
+                Ok(self.atomic_void(store, at))
+            }
+            "__sync_bool_compare_and_swap" | "__sync_val_compare_and_swap" => {
+                if arguments.len() < 3 {
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "{name} expects at least 3 arguments, got {}",
+                            arguments.len()
+                        ),
+                    ));
+                }
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                if self.program.types.is_float(value_ty) {
+                    return Err(self.error(
+                        &arguments[0],
+                        format!("{name} requires an integer or pointer object"),
+                    ));
+                }
+                let expected = self.atomic_value(&arguments[1], value_ty, name)?;
+                let desired = self.atomic_value(&arguments[2], value_ty, name)?;
+                let op = if name == "__sync_bool_compare_and_swap" {
+                    AtomicBuiltinOp::CompareSwapBool
+                } else {
+                    AtomicBuiltinOp::CompareSwapValue
+                };
+                Ok(self.atomic_node(op, value_ty, pointer, Some(desired), Some(expected), at))
+            }
+            "__sync_lock_test_and_set" => {
+                if arguments.len() < 2 {
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "{name} expects at least 2 arguments, got {}",
+                            arguments.len()
+                        ),
+                    ));
+                }
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                if self.program.types.is_float(value_ty) {
+                    return Err(self.error(
+                        &arguments[0],
+                        format!("{name} requires an integer or pointer object"),
+                    ));
+                }
+                let value = self.atomic_value(&arguments[1], value_ty, name)?;
+                Ok(self.atomic_node(
+                    AtomicBuiltinOp::Exchange,
+                    value_ty,
+                    pointer,
+                    Some(value),
+                    None,
+                    at,
+                ))
+            }
+            "__sync_lock_release" => {
+                if arguments.is_empty() {
+                    return Err(
+                        self.error(node, format!("{name} expects at least 1 argument, got 0"))
+                    );
+                }
+                let (pointer, value_ty) = self.atomic_pointer_type(&arguments[0], name)?;
+                if self.program.types.is_float(value_ty) {
+                    return Err(self.error(
+                        &arguments[0],
+                        format!("{name} requires an integer or pointer object"),
+                    ));
+                }
+                let zero = self.add_expr(ExprKind::Int(0), self.int_ty(), at);
+                let zero = self.cast(zero, value_ty, at);
+                let store = self.atomic_node(
+                    AtomicBuiltinOp::Store,
+                    value_ty,
+                    pointer,
+                    Some(zero),
+                    None,
+                    at,
+                );
+                Ok(self.atomic_void(store, at))
             }
             _ if name.starts_with("__c11_atomic_fetch_")
                 || name.starts_with("__atomic_fetch_")
@@ -1990,6 +2276,46 @@ impl Lowerer<'_> {
         Ok(())
     }
 
+    fn atomic_weak(&mut self, argument: &CppSyntaxNode, name: &str) -> Result<(), String> {
+        let weak = self.expression(argument)?;
+        let weak = self.rvalue(weak);
+        self.const_int(weak).map_err(|_| {
+            self.error(
+                argument,
+                format!("{name} weak argument must be a constant integer"),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn atomic_flag_pointer(
+        &mut self,
+        argument: &CppSyntaxNode,
+        name: &str,
+    ) -> Result<(ExprId, TypeId), String> {
+        let pointer = self.expression(argument)?;
+        let pointer = self.rvalue(pointer);
+        let pointer_ty = self.ty_of(pointer);
+        let Some(pointee) = self.program.types.pointee(pointer_ty) else {
+            return Err(self.error(argument, format!("{name} expects a pointer argument")));
+        };
+        let pointee = self.program.types.without_qualifiers(pointee);
+        let size = self.program.types.size_of(pointee).ok_or_else(|| {
+            self.error(
+                argument,
+                format!("{name} requires a complete one-byte object"),
+            )
+        })?;
+        if size != 1 {
+            return Err(self.error(
+                argument,
+                format!("{name} requires a pointer to a one-byte object"),
+            ));
+        }
+        let byte = self.program.types.primitive(TypeKind::UChar);
+        Ok((pointer, byte))
+    }
+
     fn atomic_node(
         &mut self,
         op: AtomicBuiltinOp,
@@ -1999,7 +2325,10 @@ impl Lowerer<'_> {
         expected: Option<ExprId>,
         at: usize,
     ) -> ExprId {
-        let ty = if matches!(op, AtomicBuiltinOp::CompareExchange) {
+        let ty = if matches!(
+            op,
+            AtomicBuiltinOp::CompareExchange | AtomicBuiltinOp::CompareSwapBool
+        ) {
             self.program.types.primitive(TypeKind::Bool)
         } else {
             value_ty
@@ -2429,6 +2758,12 @@ impl Lowerer<'_> {
                     "member access on non-record type {}",
                     self.program.types.type_name(base_ty)
                 ),
+            ));
+        }
+        if self.program.types.qualifiers(base_ty).is_atomic {
+            return Err(self.error(
+                node,
+                "direct member access to an atomic record is not supported",
             ));
         }
         let field = self

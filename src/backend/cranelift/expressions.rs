@@ -196,6 +196,7 @@ impl Emitter<'_, '_> {
                         | hir::ExprKind::Comma(_)
                         | hir::ExprKind::VaArg { .. }
                         | hir::ExprKind::Rvalue(_)
+                        | hir::ExprKind::StmtExpr { .. }
                 ) {
                     let _ = self.addr(expression)?;
                 }
@@ -244,6 +245,11 @@ impl Emitter<'_, '_> {
                 }
                 Ok(())
             }
+            hir::ExprKind::StmtExpr { block, .. } => {
+                self.statement(block)?;
+                Ok(())
+            }
+            hir::ExprKind::AtomicFence { signal } => self.emit_atomic_fence(signal),
             hir::ExprKind::VaStart { list } => self.va_start(list),
             hir::ExprKind::VaEnd { list } => {
                 let _ = self.eval_scalar(list)?;
@@ -425,6 +431,37 @@ impl Emitter<'_, '_> {
                 value,
                 expected,
             } => self.eval_atomic_builtin(op, value_ty, pointer, value, expected, at)?,
+            hir::ExprKind::AtomicFence { .. } => {
+                return Err(self.frontend.error(at, "atomic fence has no value"));
+            }
+            hir::ExprKind::AtomicLockFree { size, pointer } => {
+                let size_value = self.eval_scalar(size)?;
+                self.eval(pointer)?;
+                let size_ty = self.builder.func.dfg.value_type(size_value);
+                let mut result = None;
+                for bytes in [1i64, 2, 4, 8] {
+                    let constant = self.builder.ins().iconst(size_ty, bytes);
+                    let equal = self.builder.ins().icmp(IntCC::Equal, size_value, constant);
+                    result = Some(match result {
+                        Some(previous) => self.builder.ins().bor(previous, equal),
+                        None => equal,
+                    });
+                }
+                result.ok_or_else(|| "lock-free query has no sizes".to_string())?
+            }
+            hir::ExprKind::StmtExpr { block, value } => {
+                self.statement(block)?;
+                let value = value.ok_or_else(|| {
+                    self.frontend
+                        .error(at, "void statement expression used as a value")
+                })?;
+                if self.terminated {
+                    let ir_ty = self.ir_type(ty)?;
+                    self.zero_value(ir_ty)
+                } else {
+                    self.eval_scalar(value)?
+                }
+            }
             hir::ExprKind::Call { callee, arguments } => self
                 .emit_call(callee, &arguments)?
                 .ok_or_else(|| self.frontend.error(at, "void function used as a value"))?,
@@ -551,6 +588,18 @@ impl Emitter<'_, '_> {
                     .last()
                     .ok_or_else(|| self.frontend.error(node.offset, "empty comma expression"))?;
                 self.addr(*last)
+            }
+            hir::ExprKind::StmtExpr { block, value } => {
+                self.statement(block)?;
+                let value = value.ok_or_else(|| {
+                    self.frontend
+                        .error(node.offset, "void statement expression has no address")
+                })?;
+                if self.terminated {
+                    let pointer_ty = self.ptr_ty();
+                    return Ok(self.builder.ins().iconst(pointer_ty, 0));
+                }
+                self.addr(value)
             }
             _ => Err(self
                 .frontend

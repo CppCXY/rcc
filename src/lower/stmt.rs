@@ -15,6 +15,10 @@ impl Lowerer<'_> {
         match node.kind() {
             CppKind::Syntax(K::CompoundStat) => self.compound_statement(node),
             CppKind::Syntax(K::Declaration) => {
+                if let Some(expression) = self.misparsed_expression_declaration(node) {
+                    let expression = self.rvalue(expression?);
+                    return Ok(self.add_stmt(StmtKind::Expr(expression), at));
+                }
                 if let Some(call) = self.misparsed_call_declaration(node) {
                     let expression = call?;
                     return Ok(self.add_stmt(StmtKind::Expr(expression), at));
@@ -141,6 +145,111 @@ impl Lowerer<'_> {
         Ok(self.add_stmt(StmtKind::Block(statements), at))
     }
 
+    pub(super) fn statement_expression(
+        &mut self,
+        paren: &CppSyntaxNode,
+        compound: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        let at = offset(paren);
+        self.scopes.push(Scope::default());
+        let result = self.lower_statement_expression(compound, at);
+        self.scopes.pop();
+        result
+    }
+
+    fn lower_statement_expression(
+        &mut self,
+        compound: &CppSyntaxNode,
+        at: usize,
+    ) -> Result<ExprId, String> {
+        let children: Vec<_> = compound.children().collect();
+        let mut statements = Vec::new();
+        let mut result = None;
+        for (index, child) in children.iter().enumerate() {
+            let last = index + 1 == children.len();
+            if is_kind(child, K::EmptyStat) {
+                continue;
+            }
+            if self.macro_specifier(child)? {
+                if let Some(error) = self.pending_specifier_error(child) {
+                    return Err(error);
+                }
+                continue;
+            }
+            if last {
+                let expression = if is_kind(child, K::ExpressionStat) {
+                    let mut parts = child.children();
+                    let expression_node = parts.next();
+                    if parts.next().is_some() {
+                        return Err(self.error(child, "unsupported expression statement"));
+                    }
+                    match expression_node {
+                        Some(expression_node) => Some(self.expression(&expression_node)?),
+                        None => None,
+                    }
+                } else if is_kind(child, K::Declaration) {
+                    self.misparsed_expression_declaration(child).transpose()?
+                } else {
+                    None
+                };
+                if let Some(expression) = expression {
+                    let expression = self.rvalue(expression);
+                    let ty = self.ty_of(expression);
+                    if self.program.types.is_void(ty) {
+                        statements.push(self.add_stmt(StmtKind::Expr(expression), offset(child)));
+                    } else {
+                        let local = self.program.locals.len();
+                        self.program.locals.push(Local {
+                            name: format!("__rcc_statement_expression_{}", self.stmt_expr_counter),
+                            ty,
+                            storage: LocalStorage::Stack,
+                            offset: at,
+                            align: None,
+                            vla: None,
+                        });
+                        self.stmt_expr_counter += 1;
+                        let target = self.add_expr(ir::ExprKind::Local(local), ty, at);
+                        let assignment = self.add_expr(
+                            ir::ExprKind::Assign {
+                                op: None,
+                                op_ty: ty,
+                                target,
+                                value: expression,
+                            },
+                            ty,
+                            at,
+                        );
+                        statements.push(self.add_stmt(StmtKind::Expr(assignment), offset(child)));
+                        result = Some(target);
+                    }
+                    if let Some(error) = self.pending_specifier_error(child) {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            }
+            statements.push(self.statement(child)?);
+            if let Some(error) = self.pending_specifier_error(child) {
+                return Err(error);
+            }
+        }
+        if let Some(error) = self.pending_specifier_error(compound) {
+            return Err(error);
+        }
+        let block = self.add_stmt(StmtKind::Block(statements), at);
+        let ty = result
+            .map(|value| self.ty_of(value))
+            .unwrap_or_else(|| self.void_ty());
+        Ok(self.add_expr(
+            ir::ExprKind::StmtExpr {
+                block,
+                value: result,
+            },
+            ty,
+            at,
+        ))
+    }
+
     pub(super) fn static_assertion(&mut self, node: &CppSyntaxNode) -> Result<(), String> {
         if !direct_tokens(node)
             .any(|token| token.kind() == CppKind::Token(Tok::StaticAssertKeyword))
@@ -191,6 +300,9 @@ impl Lowerer<'_> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "local declaration has no type"))?;
         let (base, storage) = self.parse_specifiers(&specs)?;
+        if storage.is_auto && storage.is_typedef {
+            return Err(self.error(&specs, "__auto_type cannot be used in a typedef"));
+        }
         if storage.is_typedef && storage.align.is_some() {
             return Err(self.error(&specs, "alignment specifier cannot be applied to a typedef"));
         }
@@ -221,6 +333,44 @@ impl Lowerer<'_> {
             let (name, raw_ty, bounds) = self.declarator_type_local(&declarator, base)?;
             let name = name.ok_or_else(|| self.error(&declarator, "variable needs a name"))?;
             let initializer = child(&init, K::Initializer);
+            let mut raw_ty = raw_ty;
+            if storage.is_auto {
+                if raw_ty != base || !bounds.is_empty() {
+                    return Err(self.error(
+                        &declarator,
+                        "__auto_type requires a plain identifier as declarator",
+                    ));
+                }
+                let initializer_node = initializer.as_ref().ok_or_else(|| {
+                    self.error(&init, "__auto_type variable requires an initializer")
+                })?;
+                let value_node = single_child(initializer_node)
+                    .ok_or_else(|| self.error(initializer_node, "invalid initializer"))?;
+                if is_kind(&value_node, K::InitListExpr) {
+                    return Err(self.error(
+                        &value_node,
+                        "__auto_type requires an expression initializer",
+                    ));
+                }
+                let value = self.expression(&value_node)?;
+                let value = self.rvalue(value);
+                let inferred = self.program.types.without_qualifiers(self.ty_of(value));
+                if self.program.types.is_void(inferred) {
+                    return Err(self.error(&value_node, "__auto_type cannot deduce void"));
+                }
+                raw_ty = self.program.types.qualified(inferred, storage.qualifiers);
+                if self.program.types.qualifiers(raw_ty).is_atomic
+                    && !(self.program.types.is_integer(raw_ty)
+                        || self.program.types.is_pointer(raw_ty)
+                        || self.program.types.is_float(raw_ty)
+                        || self.is_atomic_flag_record(raw_ty))
+                {
+                    return Err(self.error(
+                        &value_node,
+                        "_Atomic is only supported for scalar types or the atomic_flag record type",
+                    ));
+                }
+            }
             let variably_modified = bounds
                 .iter()
                 .any(|bound| matches!(bound, ArrayBound::Variable(_)));
@@ -428,6 +578,54 @@ impl Lowerer<'_> {
         }
         let arguments: Vec<_> = argument_list.children().collect();
         Some(self.lower_call_by_name(&name, &named, &arguments, node))
+    }
+
+    /// A bare identifier followed by `;` is parsed as a type-only declaration.
+    /// Once the name is known to be an object or function rather than a
+    /// typedef, lower it as the expression statement it must be. GNU
+    /// statement expressions in headers end with such an expression.
+    fn misparsed_expression_declaration(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Option<Result<ExprId, String>> {
+        if child(node, K::InitDeclarator).is_some()
+            || node
+                .children()
+                .any(|child| !is_kind(&child, K::DeclSpecifierSeq))
+        {
+            return None;
+        }
+        let specs = child(node, K::DeclSpecifierSeq)?;
+        if direct_tokens(&specs).any(|token| !is_trivia(&token)) {
+            return None;
+        }
+        let mut specifiers = specs.children();
+        let named = specifiers.next()?;
+        if specifiers.next().is_some() || !is_kind(&named, K::NamedType) {
+            return None;
+        }
+        let name = identifier(&named)?;
+        let mut ordinary = false;
+        for scope in self.scopes.iter().rev() {
+            if scope.vars.contains_key(&name) || scope.constants.contains_key(&name) {
+                ordinary = true;
+                break;
+            }
+            if scope.typedefs.contains_key(&name) {
+                break;
+            }
+        }
+        if !ordinary
+            && (self.symbols.contains_key(&name)
+                || self.system_functions.contains_key(&name)
+                || self.system_variables.contains_key(&name))
+        {
+            ordinary = true;
+        }
+        if !ordinary {
+            return None;
+        }
+        Some(self.resolve_identifier(&name, &named))
     }
 
     fn if_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
@@ -694,6 +892,15 @@ impl Lowerer<'_> {
             (false, Some(expression)) => {
                 let value = self.expression(&expression)?;
                 let value = rvalue_expr(self, value);
+                let value_ty = self.ty_of(value);
+                if self.program.types.is_record(value_ty)
+                    && self.program.types.qualifiers(value_ty).is_atomic
+                {
+                    return Err(self.error(
+                        &expression,
+                        "atomic record values cannot be returned by value",
+                    ));
+                }
                 let value = self.convert_assignment(value, result, &expression)?;
                 Ok(self.add_stmt(StmtKind::Return(Some(value)), offset(node)))
             }

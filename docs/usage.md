@@ -90,7 +90,7 @@ extension with `.d`. `-MQ` is accepted as an alias for `-MT`.
 | `-D <name>[=<value>]` | Define a macro. |
 | `-U <name>` | Undefine a macro. |
 | `-include <file>` | Force-include a header. |
-| `-std=<std>` | Select `c89`, `c99`, `c11`, `c17` (default), or `c23`. |
+| `-std=<std>` | Select `c89`, `c99`, `c11`, `c17` (default), or `c23`; the `gnu89`/`gnu99`/`gnu11`/`gnu17`/`gnu2x` spellings are also accepted. |
 | `-x c` | Treat following inputs as C source; `-x none` restores extension-based input classification. |
 
 ### Target and optimization

@@ -102,6 +102,14 @@ impl Lowerer<'_> {
                 let value = self.expression(value_node)?;
                 let value = self.rvalue(value);
                 let value_ty = self.ty_of(value);
+                if self.program.types.is_record(value_ty)
+                    && self.program.types.qualifiers(value_ty).is_atomic
+                {
+                    return Err(self.error(
+                        value_node,
+                        "atomic record values cannot be copied by an initializer",
+                    ));
+                }
                 if !self.program.types.same_unqualified(value_ty, ty) {
                     return Err(self.error(
                         value_node,

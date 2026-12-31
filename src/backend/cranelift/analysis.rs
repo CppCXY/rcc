@@ -272,6 +272,17 @@ pub(super) fn analyze_function(
                             tasks.push(Task::Expression(*expected));
                         }
                     }
+                    hir::ExprKind::AtomicFence { .. } => {}
+                    hir::ExprKind::AtomicLockFree { size, pointer } => {
+                        tasks.push(Task::Expression(*size));
+                        tasks.push(Task::Expression(*pointer));
+                    }
+                    hir::ExprKind::StmtExpr { block, value } => {
+                        tasks.push(Task::Statement(*block));
+                        if let Some(value) = value {
+                            tasks.push(Task::Expression(*value));
+                        }
+                    }
                     hir::ExprKind::Unary { operand, .. } => {
                         tasks.push(Task::Expression(*operand));
                     }
