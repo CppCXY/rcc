@@ -29,6 +29,10 @@ const TARGET_MACROS: &str = r#"#define _WIN32 1
 #define _M_X64 100
 #define _M_AMD64 100
 #define _NO_CRT_STDIO_INLINE 1
+/* rcc reports __STDC__=1 like GCC, while these headers are the MSVC UCRT.
+   Keep the POSIX spellings (O_RDONLY, open, read, ...) that MSVC exposes
+   because its default __STDC__ is 0. */
+#define _CRT_DECLARE_NONSTDC_NAMES 1
 #define __pragma(...)
 "#;
 
@@ -100,5 +104,13 @@ impl Platform for WindowsPlatform {
             "timespec_get" => "_timespec64_get",
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn target_macros_keep_ucrt_nonstandard_names() {
+        assert!(super::TARGET_MACROS.contains("#define _CRT_DECLARE_NONSTDC_NAMES 1\n"));
     }
 }
