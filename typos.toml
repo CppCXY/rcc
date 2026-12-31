@@ -19,3 +19,4 @@ extend-ignore-re = [
   # "(?i)\\b(?:\\w*typ|typ_\\w*)\\b",
 ]
 [default.extend-words]
+SEH = "SEH"
