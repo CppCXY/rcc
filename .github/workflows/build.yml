@@ -46,39 +46,38 @@ jobs:
   release:
     name: GitHub Release
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Download Linux x64 binary
+      - name: Download
         uses: actions/download-artifact@v4
-        with:
-          name: rcc-linux-x64
-          path: dist/linux
-      - name: Download Windows x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: rcc-windows-x64
-          path: dist/windows
-      - name: Prepare release assets
+      - name: Compress artifacts
         shell: bash
         run: |
-          mkdir -p release-assets
-          cp dist/linux/rcc release-assets/rcc-linux-x64
-          chmod +x release-assets/rcc-linux-x64
-          cp dist/windows/rcc.exe release-assets/rcc-windows-x64.exe
-      - name: Create or update GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          assets=(release-assets/rcc-linux-x64 release-assets/rcc-windows-x64.exe)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" --title "$tag" --generate-notes --verify-tag
-          fi
+          shopt -s nullglob
+
+          for dir in rcc-*; do
+            [ -d "$dir" ] || continue
+
+            base_name="$(basename "$dir")"
+            if [[ "$base_name" == *windows* ]]; then
+              zip -j "${base_name}.zip" "$dir"/*.exe
+            else
+              chmod +x "$dir"/*
+              tar -zcvf "${base_name}.tar.gz" -C "$dir" .
+            fi
+          done
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            *.zip
+            *.tar.gz
+          token: ${{ secrets.RELEASE || github.token }}

@@ -183,17 +183,20 @@ artifacts:
 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `rcc-linux-x64` | `target/x86_64-unknown-linux-gnu/release/rcc` |
 | `windows-latest` | `x86_64-pc-windows-msvc` | `rcc-windows-x64` | `target/x86_64-pc-windows-msvc/release/rcc.exe` |
 
-On a `v*` tag push, a release job downloads both artifacts and creates or
-updates the GitHub Release for that tag. The release assets are:
+On a `v*` tag push, a release job downloads both artifacts, packages Linux as
+`tar.gz` and Windows as `zip`, and creates or updates the GitHub Release for
+that tag. The release assets are:
 
 | Release asset | Built from |
 | --- | --- |
-| `rcc-linux-x64` | the Linux x64 artifact |
-| `rcc-windows-x64.exe` | the Windows x64 artifact |
+| `rcc-linux-x64.tar.gz` | the Linux x64 artifact |
+| `rcc-windows-x64.zip` | the Windows x64 artifact |
 
-Manual dispatch only uploads workflow artifacts; it does not create a GitHub
-Release. The build workflow currently publishes only the Linux x64 and Windows
-x64 targets.
+Manual dispatch on a branch only uploads workflow artifacts; a manual run whose
+selected ref is a tag uses the same release path. The build workflow currently
+publishes only the Linux x64 and Windows x64 targets. The release action uses
+the repository secret `RELEASE` when it is configured, and otherwise falls back
+to the workflow's `github.token`.
 
 ### Publish workflow
 
