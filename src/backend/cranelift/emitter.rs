@@ -40,8 +40,8 @@ pub(super) struct ScopedLocal {
 pub(super) struct Emitter<'a, 'b> {
     pub(super) frontend: &'a Frontend,
     pub(super) program: &'a hir::Program,
-    pub(super) functions: &'a [FuncId],
-    pub(super) data_ids: &'a [DataId],
+    pub(super) functions: &'a [Option<FuncId>],
+    pub(super) data_ids: &'a [Option<DataId>],
     pub(super) module: &'a mut ObjectModule,
     pub(super) builder: FunctionBuilder<'b>,
     pub(super) mem_flags: MemFlagsData,
@@ -399,10 +399,11 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn global_addr(&mut self, global: GlobalId) -> Result<Value, String> {
-        let data_id = *self
+        let data_id = (*self
             .data_ids
             .get(global)
-            .ok_or_else(|| "missing global symbol".to_string())?;
+            .ok_or_else(|| "missing global symbol".to_string())?)
+        .ok_or_else(|| "missing referenced global symbol".to_string())?;
         let reference = self.module.declare_data_in_func(data_id, self.builder.func);
         let ptr = self.ptr_ty();
         if self.program.globals[global].is_thread_local {
@@ -413,10 +414,11 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn function_addr(&mut self, function: FunctionId) -> Result<Value, String> {
-        let function_id = *self
+        let function_id = (*self
             .functions
             .get(function)
-            .ok_or_else(|| "missing function symbol".to_string())?;
+            .ok_or_else(|| "missing function symbol".to_string())?)
+        .ok_or_else(|| "missing referenced function symbol".to_string())?;
         let reference = self
             .module
             .declare_func_in_func(function_id, self.builder.func);

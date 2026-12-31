@@ -7,8 +7,8 @@ use crate::opt;
 pub(super) fn define_function(
     frontend: &Frontend,
     program: &hir::Program,
-    functions: &[FuncId],
-    data_ids: &[DataId],
+    functions: &[Option<FuncId>],
+    data_ids: &[Option<DataId>],
     module: &mut ObjectModule,
     function_id: FunctionId,
     function: &hir::Function,
@@ -24,9 +24,10 @@ pub(super) fn define_function(
         return Err(frontend.error(function.offset, "function has non-function type"));
     };
     let result = function_type.result;
-    let id = *functions
+    let id = (*functions
         .get(function_id)
-        .ok_or_else(|| frontend.error(function.offset, "missing function symbol"))?;
+        .ok_or_else(|| frontend.error(function.offset, "missing function symbol"))?)
+    .ok_or_else(|| frontend.error(function.offset, "missing defined function symbol"))?;
     let function_plan = abi
         .function_plan(module, &program.types, function_type, true)
         .map_err(|message| frontend.error(function.offset, message))?;

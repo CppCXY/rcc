@@ -56,12 +56,13 @@ impl Emitter<'_, '_> {
             !function_type.variadic
                 && plan.variadic_call.is_none()
                 && plan.hidden_arguments.is_empty()
-                && self
-                    .module
-                    .declarations()
-                    .get_function_decl(self.functions[*function_id])
-                    .signature
-                    == plan.signature
+                && self.functions[*function_id].is_some_and(|function_id| {
+                    self.module
+                        .declarations()
+                        .get_function_decl(function_id)
+                        .signature
+                        == plan.signature
+                })
         });
         let abi::CallPlan {
             signature: raw_signature,
@@ -204,7 +205,8 @@ impl Emitter<'_, '_> {
             ));
         }
         let call = if let Some(function_id) = direct_function {
-            let function_id = self.functions[function_id];
+            let function_id = self.functions[function_id]
+                .ok_or_else(|| "missing direct function symbol".to_string())?;
             let callee = self
                 .module
                 .declare_func_in_func(function_id, self.builder.func);

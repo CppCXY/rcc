@@ -128,8 +128,14 @@ fn object(
         ));
     }
 
+    let referenced_functions = referenced_functions(program);
+    let referenced_globals = referenced_globals(program);
     let mut function_ids = Vec::with_capacity(program.functions.len());
-    for function in &program.functions {
+    for (function_id, function) in program.functions.iter().enumerate() {
+        if function.body.is_none() && !referenced_functions.contains(&function_id) {
+            function_ids.push(None);
+            continue;
+        }
         let TypeKind::Function(function_type) = program.types.kind(function.ty) else {
             return Err(frontend.error(
                 function.offset,
@@ -164,13 +170,17 @@ fn object(
                     format!("cannot declare {}: {error}", function.name),
                 )
             })?;
-        function_ids.push(id);
+        function_ids.push(Some(id));
     }
 
     // Declare all data objects before defining any initializer: a static initializer can
     // refer to a global declared later in the translation unit.
     let mut data_ids = Vec::with_capacity(program.globals.len());
-    for global in &program.globals {
+    for (global_id, global) in program.globals.iter().enumerate() {
+        if !global.defined && !referenced_globals.contains(&global_id) {
+            data_ids.push(None);
+            continue;
+        }
         let linkage = if global.defined {
             if global.is_static {
                 Linkage::Local
@@ -188,7 +198,7 @@ fn object(
                     format!("cannot declare {}: {error}", global.name),
                 )
             })?;
-        data_ids.push(id);
+        data_ids.push(Some(id));
     }
 
     for (global_id, global) in program.globals.iter().enumerate() {
@@ -220,7 +230,8 @@ fn object(
                 }
                 match &relocation.target {
                     RelocTarget::Global(target) => {
-                        let target_id = data_ids[*target];
+                        let target_id = data_ids[*target]
+                            .ok_or_else(|| "missing initializer data symbol".to_string())?;
                         let symbol = module.declare_data_in_data(target_id, &mut description);
                         description.write_data_addr(
                             relocation.offset as u32,
@@ -229,7 +240,8 @@ fn object(
                         );
                     }
                     RelocTarget::Function(target) => {
-                        let target_id = function_ids[*target];
+                        let target_id = function_ids[*target]
+                            .ok_or_else(|| "missing initializer function symbol".to_string())?;
                         let symbol = module.declare_func_in_data(target_id, &mut description);
                         description.write_function_addr(relocation.offset as u32, symbol);
                     }
@@ -255,7 +267,10 @@ fn object(
         }
         description.set_align(align as u64);
         module
-            .define_data(data_ids[global_id], &description)
+            .define_data(
+                data_ids[global_id].ok_or_else(|| "missing defined data symbol".to_string())?,
+                &description,
+            )
             .map_err(|error| {
                 frontend.error(
                     global.offset,
@@ -300,6 +315,44 @@ fn object(
     product
         .emit()
         .map_err(|error| format!("cannot emit object file: {error}"))
+}
+
+fn referenced_functions(program: &hir::Program) -> HashSet<FunctionId> {
+    let mut referenced = HashSet::new();
+    for expression in &program.exprs {
+        if let hir::ExprKind::Function(function) = expression.kind {
+            referenced.insert(function);
+        }
+    }
+    for global in &program.globals {
+        if let Some(initializer) = &global.init {
+            for relocation in &initializer.relocations {
+                if let RelocTarget::Function(function) = &relocation.target {
+                    referenced.insert(*function);
+                }
+            }
+        }
+    }
+    referenced
+}
+
+fn referenced_globals(program: &hir::Program) -> HashSet<GlobalId> {
+    let mut referenced = HashSet::new();
+    for expression in &program.exprs {
+        if let hir::ExprKind::Global(global) = expression.kind {
+            referenced.insert(global);
+        }
+    }
+    for global in &program.globals {
+        if let Some(initializer) = &global.init {
+            for relocation in &initializer.relocations {
+                if let RelocTarget::Global(target) = &relocation.target {
+                    referenced.insert(*target);
+                }
+            }
+        }
+    }
+    referenced
 }
 
 fn define_string_data(module: &mut ObjectModule, bytes: &[u8]) -> Result<DataId, String> {

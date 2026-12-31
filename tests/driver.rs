@@ -2805,6 +2805,26 @@ int main(void) {
 }
 
 #[test]
+fn omits_unreferenced_external_declarations() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("unused.h"),
+        "extern int unused_function(int);\nextern int unused_variable;\n",
+    )
+    .unwrap();
+    let source = directory.path().join("program.c");
+    std::fs::write(
+        &source,
+        "#include \"unused.h\"\nextern void unused_another(void);\nint main(void) { return 0; }\n",
+    )
+    .unwrap();
+    let executable = directory.path().join("program.exe");
+    success(&compile(&source, &executable, false));
+    let run = Command::new(executable).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
 fn applies_alignas_to_globals_locals_and_record_fields() {
     let run = compile_and_run_source(
         r#"#include <stddef.h>
