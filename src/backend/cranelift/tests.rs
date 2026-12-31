@@ -503,18 +503,32 @@ int entry(int input) {
 }
 
 #[test]
+fn emits_elf_object_for_pretty_function_identifier() {
+    let object = compile_linux(
+        r#"
+const char *pretty_name(void) {
+    return __PRETTY_FUNCTION__;
+}
+"#,
+    );
+    let file = object::File::parse(&*object).unwrap();
+    assert_eq!(file.format(), BinaryFormat::Elf);
+    assert!(file.section_by_name(".text").is_some());
+}
+
+#[test]
 #[ignore = "requires a local Linux sysroot and RCC_TEST_ZLIB_SRC"]
 fn compiles_zlib_linux_sources_when_a_fixture_is_configured() {
-    let Some(mut include_paths) = fixture_include_paths() else {
+    let Some(include_paths) = fixture_include_paths() else {
         return;
     };
     let Some(zlib_source) = std::env::var_os("RCC_TEST_ZLIB_SRC") else {
         return;
     };
     let zlib_source = PathBuf::from(zlib_source);
-    include_paths.push(zlib_source.clone());
     let object_directory = std::env::var_os("RCC_TEST_ZLIB_OBJECT_DIR").map(PathBuf::from);
     let mut options = ParseOptions::default();
+    options.include_dirs.push(zlib_source.clone());
     // configure writes this into zconf.h on Linux; gzlib.c then sees lseek and
     // SEEK_* through unistd.h.
     options
@@ -537,6 +551,14 @@ fn compiles_zlib_linux_sources_when_a_fixture_is_configured() {
     for source in &sources {
         match try_compile_linux_path(source, include_paths.clone(), &options) {
             Ok(object) => {
+                let has_text = object::File::parse(&*object).is_ok_and(|file| {
+                    file.section_by_name(".text")
+                        .is_some_and(|section| section.size() > 0)
+                });
+                if !has_text {
+                    failures.push(format!("{}: emitted no .text section", source.display()));
+                    continue;
+                }
                 compiled += 1;
                 if let Some(directory) = &object_directory {
                     std::fs::create_dir_all(directory).unwrap();

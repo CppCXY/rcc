@@ -89,6 +89,8 @@ The lowering layer implements:
 - `__builtin_offsetof`;
 - `__builtin_va_start`, `__builtin_va_arg`, `__builtin_va_end`, and
   `__builtin_va_copy`.
+- `__func__`, `__FUNCTION__`, and `__PRETTY_FUNCTION__` as the current
+  function name.
 
 `__has_builtin` reports true only for the builtins rcc implements. Common
 MSVC declaration decorations, including `__declspec(...)`, `__cdecl`,

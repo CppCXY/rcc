@@ -299,7 +299,9 @@ impl Lowerer<'_> {
             self.symbols.insert(name.to_string(), Symbol::Global(id));
             return Ok(self.add_expr(ExprKind::Global(id), ty, at_offset));
         }
-        if name == "__func__" || name == "__FUNCTION__" {
+        // In C, GCC defines __PRETTY_FUNCTION__ as the current function name,
+        // just like __func__ and __FUNCTION__.
+        if matches!(name, "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__") {
             let main = self
                 .current
                 .as_ref()
