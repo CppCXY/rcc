@@ -1,5 +1,6 @@
 use super::decl::ArrayBound;
 use super::{Lowerer, Symbol};
+use crate::ir;
 use crate::ir::types::{FunctionType, TypeId, TypeKind};
 use crate::ir::{ExprKind, Function, Local, LocalId, LocalStorage, VlaDimension, VlaInfo};
 
@@ -62,7 +63,7 @@ impl Lowerer<'_> {
         for length in lengths {
             product = self.add_expr(
                 ExprKind::Binary {
-                    op: crate::ir::BinaryOp::Multiply,
+                    op: ir::BinaryOp::Multiply,
                     left: product,
                     right: length,
                 },
@@ -78,7 +79,7 @@ impl Lowerer<'_> {
         let element_size = self.add_expr(ExprKind::Int(element_size as i128), size_type, at);
         let size_expression = self.add_expr(
             ExprKind::Binary {
-                op: crate::ir::BinaryOp::Multiply,
+                op: ir::BinaryOp::Multiply,
                 left: product,
                 right: element_size,
             },

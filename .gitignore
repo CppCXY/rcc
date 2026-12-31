@@ -2,3 +2,4 @@
 .cppls
 cpp_dump.exe
 /corpus/
+lint/__pycache__

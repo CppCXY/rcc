@@ -5,6 +5,7 @@
 //! completely different encodings. The generic emitter only asks this layer
 //! to record/emit the selected format.
 
+use crate::platform;
 mod windows_x64;
 
 use cranelift_codegen::CompiledCode;
@@ -26,9 +27,9 @@ pub enum UnwindPolicy {
 impl UnwindPolicy {
     pub fn for_target(target: &TargetSpec) -> Result<Self, String> {
         match target.abi {
-            crate::platform::AbiKind::WindowsX64 => Ok(Self::WindowsX64),
-            crate::platform::AbiKind::SystemVX64 => Ok(Self::SystemVEhFrame),
-            crate::platform::AbiKind::AppleAArch64 => Err(format!(
+            platform::AbiKind::WindowsX64 => Ok(Self::WindowsX64),
+            platform::AbiKind::SystemVX64 => Ok(Self::SystemVEhFrame),
+            platform::AbiKind::AppleAArch64 => Err(format!(
                 "unwind policy for {} is not implemented yet",
                 target.triple
             )),

@@ -1,3 +1,5 @@
+use super::child;
+use super::direct_tokens;
 use cpp_parser::{CppKind, CppSyntaxNode, CppSyntaxToken, CppTokenKind as T};
 
 use super::{
@@ -8,11 +10,11 @@ use crate::ir::types::{TypeId, TypeKind, TypeTable};
 
 pub(super) fn node_identifier(node: &CppSyntaxNode) -> Option<String> {
     if let Some(name) =
-        super::child(node, cpp_parser::CppSyntaxKind::NameExpr).and_then(|node| identifier(&node))
+        child(node, cpp_parser::CppSyntaxKind::NameExpr).and_then(|node| identifier(&node))
     {
         return Some(name);
     }
-    let identifiers: Vec<_> = super::direct_tokens(node)
+    let identifiers: Vec<_> = direct_tokens(node)
         .filter(|token| !is_trivia(token) && token.kind() == CppKind::Token(T::Identifier))
         .filter(|token| !is_calling_convention(token.text()))
         .map(|token| token.text().to_string())

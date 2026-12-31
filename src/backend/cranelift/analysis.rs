@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir;
 
 /// Per-function facts gathered before lowering: scalar locals that may stay in
 /// SSA, their recorded writes for range analysis, computed-goto usage and
@@ -33,7 +34,7 @@ pub(super) fn label_table_dispatch(
     Some((*global, *index))
 }
 
-fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local) -> bool {
+fn local_can_be_promoted(types: &ir::types::TypeTable, local: &hir::Local) -> bool {
     local.storage == LocalStorage::Stack
         && !types.qualifiers(local.ty).is_volatile
         && !types.qualifiers(local.ty).is_atomic

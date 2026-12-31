@@ -617,13 +617,14 @@ fn number(output: &mut String, name: &str, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform;
 
     #[test]
     fn target_macros_describe_va_list_and_aarch64() {
-        let linux = predefined_macros(&crate::platform::TargetSpec::LINUX_X64_GNU, "c17");
+        let linux = predefined_macros(&platform::TargetSpec::LINUX_X64_GNU, "c17");
         assert!(linux.contains("#define __builtin_va_list char *\n"));
         assert!(!linux.contains("__builtin_ms_va_list"));
-        let macos = predefined_macros(&crate::platform::TargetSpec::MACOS_ARM64, "c17");
+        let macos = predefined_macros(&platform::TargetSpec::MACOS_ARM64, "c17");
         assert!(macos.contains("#define __builtin_va_list char *\n"));
         assert!(macos.contains("#define __aarch64__ 1\n"));
         assert!(macos.contains("#define __LP64__ 1\n"));
@@ -631,11 +632,11 @@ mod tests {
 
     #[test]
     fn floating_limits_follow_the_long_double_format() {
-        let linux = predefined_macros(&crate::platform::TargetSpec::LINUX_X64_GNU, "c17");
+        let linux = predefined_macros(&platform::TargetSpec::LINUX_X64_GNU, "c17");
         assert!(linux.contains("#define __DBL_MANT_DIG__ 53\n"));
         assert!(linux.contains("#define __LDBL_MANT_DIG__ 64\n"));
         assert!(linux.contains("#define __DECIMAL_DIG__ 21\n"));
-        let windows = predefined_macros(&crate::platform::TargetSpec::WINDOWS_X64_MSVC, "c17");
+        let windows = predefined_macros(&platform::TargetSpec::WINDOWS_X64_MSVC, "c17");
         assert!(windows.contains("#define __LDBL_MANT_DIG__ 53\n"));
         assert!(windows.contains("#define __DECIMAL_DIG__ 17\n"));
     }

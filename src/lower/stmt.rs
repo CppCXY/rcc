@@ -1,3 +1,4 @@
+use crate::ir;
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use super::decl::ArrayBound;
@@ -675,5 +676,5 @@ fn rvalue_expr(lowerer: &mut Lowerer<'_>, expression: ExprId) -> ExprId {
         return expression;
     };
     let offset = lowerer.expr_offset(expression);
-    lowerer.add_expr(crate::ir::ExprKind::Decay(expression), decayed, offset)
+    lowerer.add_expr(ir::ExprKind::Decay(expression), decayed, offset)
 }

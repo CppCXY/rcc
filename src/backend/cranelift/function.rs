@@ -1,6 +1,7 @@
 use super::analysis::{FunctionAnalysis, label_table_targets};
 use super::emitter::{ComputedGotoDispatch, Emitter, TableDispatch};
 use super::*;
+use crate::opt;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn define_function(
@@ -416,7 +417,7 @@ fn collect_label_scopes(
             collect_label_scopes(program, *body, active, scopes);
         }
         StmtKind::Label(name) => {
-            if name.starts_with(crate::opt::INLINE_END_LABEL_PREFIX) {
+            if name.starts_with(opt::INLINE_END_LABEL_PREFIX) {
                 // Synthetic inline labels are only direct goto targets, so
                 // they do not need protection from computed gotos. Direct
                 // gotos use the target's lexical depth instead.

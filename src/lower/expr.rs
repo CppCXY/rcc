@@ -1,3 +1,6 @@
+use super::identifier;
+use crate::frontend;
+use crate::ir;
 use std::collections::HashSet;
 
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
@@ -122,7 +125,7 @@ impl Lowerer<'_> {
     }
 
     fn identifier_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
-        let name = super::identifier(node).ok_or_else(|| self.error(node, "invalid identifier"))?;
+        let name = identifier(node).ok_or_else(|| self.error(node, "invalid identifier"))?;
         self.resolve_identifier(&name, node)
     }
 
@@ -247,7 +250,7 @@ impl Lowerer<'_> {
         }
         if let Some(ty) = self.system_functions.get(name).copied() {
             let id = self.program.functions.len();
-            self.program.functions.push(crate::ir::Function {
+            self.program.functions.push(ir::Function {
                 name: name.to_string(),
                 ty,
                 parameters: Vec::new(),
@@ -264,7 +267,7 @@ impl Lowerer<'_> {
             && let Some(ty) = self.system_functions.get(alias).copied()
         {
             let id = self.program.functions.len();
-            self.program.functions.push(crate::ir::Function {
+            self.program.functions.push(ir::Function {
                 name: alias.to_string(),
                 ty,
                 parameters: Vec::new(),
@@ -279,7 +282,7 @@ impl Lowerer<'_> {
         }
         if let Some(ty) = self.system_variables.get(name).copied() {
             let id = self.program.globals.len();
-            self.program.globals.push(crate::ir::Global {
+            self.program.globals.push(ir::Global {
                 name: name.to_string(),
                 ty,
                 is_static: false,
@@ -312,7 +315,7 @@ impl Lowerer<'_> {
         let (kind, size) = match prefix {
             StringPrefix::Narrow => (TypeKind::Char, 1),
             StringPrefix::Utf8 => match self.frontend.standard() {
-                crate::frontend::CStandard::C23 => (TypeKind::UChar, 1),
+                frontend::CStandard::C23 => (TypeKind::UChar, 1),
                 _ => (TypeKind::Char, 1),
             },
             StringPrefix::Utf16 => (TypeKind::UShort, 2),
@@ -1153,7 +1156,7 @@ impl Lowerer<'_> {
             return self.builtin_call(&name, &arguments, node);
         }
         if matches!(callee_node.kind(), CppKind::Syntax(K::IdentifierExpr))
-            && super::identifier(&callee_node).as_deref() == Some("__va_start")
+            && identifier(&callee_node).as_deref() == Some("__va_start")
         {
             return self.va_start_call(&arguments, node);
         }
@@ -1983,7 +1986,7 @@ impl Lowerer<'_> {
                     let length = self.vla_dimension_length(&vla, position, at);
                     let scaled = self.add_expr(
                         ExprKind::Binary {
-                            op: crate::ir::BinaryOp::Multiply,
+                            op: ir::BinaryOp::Multiply,
                             left: previous,
                             right: length,
                         },
@@ -1992,7 +1995,7 @@ impl Lowerer<'_> {
                     );
                     self.add_expr(
                         ExprKind::Binary {
-                            op: crate::ir::BinaryOp::Add,
+                            op: ir::BinaryOp::Add,
                             left: scaled,
                             right: index,
                         },
@@ -2016,18 +2019,13 @@ impl Lowerer<'_> {
         )))
     }
 
-    fn vla_dimension_length(
-        &mut self,
-        vla: &crate::ir::VlaInfo,
-        position: usize,
-        at: usize,
-    ) -> ExprId {
+    fn vla_dimension_length(&mut self, vla: &ir::VlaInfo, position: usize, at: usize) -> ExprId {
         let size_type = self.program.types.size_type();
         match &vla.dimensions[position] {
-            crate::ir::VlaDimension::Constant(length) => {
+            ir::VlaDimension::Constant(length) => {
                 self.add_expr(ExprKind::Int(*length as i128), size_type, at)
             }
-            crate::ir::VlaDimension::Variable { local, .. } => {
+            ir::VlaDimension::Variable { local, .. } => {
                 self.add_expr(ExprKind::Local(*local), size_type, at)
             }
         }
@@ -2061,7 +2059,7 @@ impl Lowerer<'_> {
             .ok_or_else(|| self.error(node, "member access has no base"))?;
         let field_name = parts
             .next()
-            .and_then(|name| super::identifier(&name).or_else(|| node_identifier(&name)))
+            .and_then(|name| identifier(&name).or_else(|| node_identifier(&name)))
             .or_else(|| {
                 direct_tokens(node)
                     .find(|token| token.kind() == CppKind::Token(Tok::Identifier))

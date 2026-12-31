@@ -1,3 +1,4 @@
+use crate::ir;
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode, CppSyntaxToken};
 
 use super::support::{
@@ -1114,7 +1115,7 @@ impl Lowerer<'_> {
                     ty,
                     offset: 0,
                     align: storage.align,
-                    bit_field: Some(crate::ir::types::BitField { offset: 0, width }),
+                    bit_field: Some(ir::types::BitField { offset: 0, width }),
                 });
             }
         }
