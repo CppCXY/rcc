@@ -524,9 +524,23 @@ impl Emitter<'_, '_> {
                 self.builder.ins().isub(old, scaled)
             });
         }
-        let old = self.convert_scalar(old, target_ty, op_ty, at)?;
         let right_ty = self.ty(value);
         let right = self.eval_scalar(value)?;
+        self.compound_value(op, op_ty, target_ty, old, right, right_ty, at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compound_value(
+        &mut self,
+        op: BinaryOp,
+        op_ty: TypeId,
+        target_ty: TypeId,
+        old: Value,
+        right: Value,
+        right_ty: TypeId,
+        at: usize,
+    ) -> Result<Value, String> {
+        let old = self.convert_scalar(old, target_ty, op_ty, at)?;
         let result = match op {
             BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
                 let right_ir = self.builder.func.dfg.value_type(right);
@@ -626,24 +640,55 @@ impl Emitter<'_, '_> {
                 let new = self.builder.ins().iadd_imm_s(old, amount);
                 return Ok(if prefix { new } else { old });
             }
-            if !self.program.types.is_integer(target_ty)
-                || matches!(self.program.types.kind(target_ty), TypeKind::Bool)
-            {
-                return Err(self
-                    .frontend
-                    .error(at, "atomic increment of this type is not supported"));
+            let kind = self.program.types.kind(target_ty).clone();
+            if matches!(&kind, TypeKind::Bool) {
+                let (old, new) = self.atomic_cas_update(address, target_ty, |this, old| {
+                    Ok(this.bool_increment(old, delta))
+                })?;
+                return Ok(if prefix { new } else { old });
             }
-            let ir_ty = self.ir_type(target_ty)?;
-            let input = self.builder.ins().iconst(ir_ty, i64::from(delta));
-            let old = self.atomic_rmw(address, target_ty, op, input)?;
-            let new = self.builder.ins().iadd_imm_s(old, i64::from(delta));
+            if self.program.types.is_integer(target_ty) {
+                let ir_ty = self.ir_type(target_ty)?;
+                let input = self.builder.ins().iconst(ir_ty, i64::from(delta));
+                let old = self.atomic_rmw(address, target_ty, op, input)?;
+                let new = self.builder.ins().iadd_imm_s(old, i64::from(delta));
+                return Ok(if prefix { new } else { old });
+            }
+            let (old, new) = match kind {
+                TypeKind::Float => self.atomic_cas_update(address, target_ty, |this, old| {
+                    let one = this.builder.ins().f32const(1.0);
+                    Ok(if delta > 0 {
+                        this.builder.ins().fadd(old, one)
+                    } else {
+                        this.builder.ins().fsub(old, one)
+                    })
+                })?,
+                TypeKind::Double => self.atomic_cas_update(address, target_ty, |this, old| {
+                    let one = this.builder.ins().f64const(1.0);
+                    Ok(if delta > 0 {
+                        this.builder.ins().fadd(old, one)
+                    } else {
+                        this.builder.ins().fsub(old, one)
+                    })
+                })?,
+                TypeKind::LongDouble => {
+                    return Err(self
+                        .frontend
+                        .error(at, "atomic long double is not supported"));
+                }
+                _ => {
+                    return Err(self
+                        .frontend
+                        .error(at, "atomic increment of this type is not supported"));
+                }
+            };
             return Ok(if prefix { new } else { old });
         }
         if let Some((base, offset, bit_field)) = self.bit_field_member(target) {
             let address = self.bit_field_address(base, offset)?;
             let old = self.load_bit_field(address, target_ty, bit_field)?;
             let new = if matches!(self.program.types.kind(target_ty), TypeKind::Bool) {
-                self.builder.ins().iconst(types::I8, i64::from(delta > 0))
+                self.bool_increment(old, delta)
             } else {
                 self.builder.ins().iadd_imm_s(old, i64::from(delta))
             };
@@ -665,7 +710,7 @@ impl Emitter<'_, '_> {
                     .iadd_imm_s(old, i64::from(delta) * size as i64)
             }
             TypeKind::Float => {
-                let one = self.builder.ins().f32const(delta as f32);
+                let one = self.builder.ins().f32const(1.0);
                 if delta > 0 {
                     self.builder.ins().fadd(old, one)
                 } else {
@@ -673,7 +718,7 @@ impl Emitter<'_, '_> {
                 }
             }
             TypeKind::Double => {
-                let one = self.builder.ins().f64const(delta as f64);
+                let one = self.builder.ins().f64const(1.0);
                 if delta > 0 {
                     self.builder.ins().fadd(old, one)
                 } else {
@@ -681,19 +726,30 @@ impl Emitter<'_, '_> {
                 }
             }
             TypeKind::LongDouble => {
-                let one = self.builder.ins().f64const(delta as f64);
+                let one = self.builder.ins().f64const(1.0);
                 if delta > 0 {
                     self.builder.ins().fadd(old, one)
                 } else {
                     self.builder.ins().fsub(old, one)
                 }
             }
-            TypeKind::Bool => self.builder.ins().iconst(types::I8, i64::from(delta > 0)),
+            TypeKind::Bool => self.bool_increment(old, delta),
             _ => self.builder.ins().iadd_imm_s(old, i64::from(delta)),
         };
         self.store_location(destination, target_ty, new)?;
         let _ = at;
         Ok(if prefix { new } else { old })
+    }
+
+    /// Apply `++` or `--` to a `_Bool` after integer promotion: false++ and
+    /// true++ are true, while decrement toggles the value.
+    fn bool_increment(&mut self, old: Value, delta: i32) -> Value {
+        if delta > 0 {
+            self.builder.ins().iconst(types::I8, 1)
+        } else {
+            let one = self.builder.ins().iconst(types::I8, 1);
+            self.builder.ins().bxor(old, one)
+        }
     }
 
     fn atomic_rmw(
@@ -711,10 +767,77 @@ impl Emitter<'_, '_> {
             .atomic_rmw(ir_ty, flags, op, address, input))
     }
 
+    /// Apply a read-modify-write operation through an atomic compare-exchange
+    /// loop. Unlike `atomic_rmw`, this also supports floating-point bit
+    /// patterns, Boolean values, and operations without a native atomic RMW
+    /// instruction. Returns the successful old and new values of `target_ty`.
+    fn atomic_cas_update<F>(
+        &mut self,
+        address: Value,
+        target_ty: TypeId,
+        compute: F,
+    ) -> Result<(Value, Value), String>
+    where
+        F: FnOnce(&mut Self, Value) -> Result<Value, String>,
+    {
+        let flags = self.mem_flags;
+        let ir_ty = self.ir_type(target_ty)?;
+        let storage_ty = self.atomic_storage_type(ir_ty)?;
+        let initial = self.builder.ins().atomic_load(storage_ty, flags, address);
+        let retry = self.new_block();
+        let done = self.new_block();
+        let old_bits = self.builder.append_block_param(retry, storage_ty);
+        let old_result = self.builder.append_block_param(done, storage_ty);
+        let new_result = self.builder.append_block_param(done, storage_ty);
+        self.builder.ins().jump(retry, &[BlockArg::from(initial)]);
+        self.terminated = true;
+        self.switch_to(retry);
+
+        let old = if storage_ty == ir_ty {
+            old_bits
+        } else {
+            self.builder.ins().bitcast(ir_ty, self.mem_flags, old_bits)
+        };
+        let new = compute(self, old)?;
+        let new_bits = if storage_ty == ir_ty {
+            new
+        } else {
+            self.builder.ins().bitcast(storage_ty, self.mem_flags, new)
+        };
+        let observed = self
+            .builder
+            .ins()
+            .atomic_cas(flags, address, old_bits, new_bits);
+        let success = self.builder.ins().icmp(IntCC::Equal, observed, old_bits);
+        self.builder.ins().brif(
+            success,
+            done,
+            &[BlockArg::from(old_bits), BlockArg::from(new_bits)],
+            retry,
+            &[BlockArg::from(observed)],
+        );
+        self.terminated = true;
+        self.switch_to(done);
+
+        if storage_ty == ir_ty {
+            Ok((old_result, new_result))
+        } else {
+            let old = self
+                .builder
+                .ins()
+                .bitcast(ir_ty, self.mem_flags, old_result);
+            let new = self
+                .builder
+                .ins()
+                .bitcast(ir_ty, self.mem_flags, new_result);
+            Ok((old, new))
+        }
+    }
+
     fn atomic_compound_assignment(
         &mut self,
         op: BinaryOp,
-        _op_ty: TypeId,
+        op_ty: TypeId,
         target_ty: TypeId,
         target: ExprId,
         value: ExprId,
@@ -744,36 +867,49 @@ impl Emitter<'_, '_> {
                 self.builder.ins().isub(old, scaled)
             });
         }
-        if !self.program.types.is_integer(target_ty)
-            || matches!(self.program.types.kind(target_ty), TypeKind::Bool)
-        {
+        if !self.program.types.is_integer(target_ty) && !self.program.types.is_float(target_ty) {
             return Err(self.frontend.error(
                 at,
-                "atomic compound assignment is only supported for integer and pointer types",
+                "atomic compound assignment is only supported for numeric and pointer types",
             ));
         }
-        let right = self.convert_scalar(right, right_ty, target_ty, at)?;
-        let rmw_op = match op {
-            BinaryOp::Add => ir::AtomicRmwOp::Add,
-            BinaryOp::Subtract => ir::AtomicRmwOp::Sub,
-            BinaryOp::BitAnd => ir::AtomicRmwOp::And,
-            BinaryOp::BitOr => ir::AtomicRmwOp::Or,
-            BinaryOp::BitXor => ir::AtomicRmwOp::Xor,
-            _ => {
-                return Err(self
-                    .frontend
-                    .error(at, "atomic compound assignment supports +, -, &, |, and ^"));
+        if matches!(self.program.types.kind(target_ty), TypeKind::LongDouble) {
+            return Err(self
+                .frontend
+                .error(at, "atomic long double is not supported"));
+        }
+
+        // Native atomic RMW instructions cover the common integer operations.
+        // Multiplication, division, shifts, floating-point arithmetic, and
+        // Boolean operations use a compare-exchange loop instead.
+        if self.program.types.is_integer(target_ty)
+            && !matches!(self.program.types.kind(target_ty), TypeKind::Bool)
+        {
+            let rmw_op = match op {
+                BinaryOp::Add => Some(ir::AtomicRmwOp::Add),
+                BinaryOp::Subtract => Some(ir::AtomicRmwOp::Sub),
+                BinaryOp::BitAnd => Some(ir::AtomicRmwOp::And),
+                BinaryOp::BitOr => Some(ir::AtomicRmwOp::Or),
+                BinaryOp::BitXor => Some(ir::AtomicRmwOp::Xor),
+                _ => None,
+            };
+            if let Some(rmw_op) = rmw_op {
+                let right = self.convert_scalar(right, right_ty, target_ty, at)?;
+                let old = self.atomic_rmw(address, target_ty, rmw_op, right)?;
+                return Ok(match op {
+                    BinaryOp::Add => self.builder.ins().iadd(old, right),
+                    BinaryOp::Subtract => self.builder.ins().isub(old, right),
+                    BinaryOp::BitAnd => self.builder.ins().band(old, right),
+                    BinaryOp::BitOr => self.builder.ins().bor(old, right),
+                    BinaryOp::BitXor => self.builder.ins().bxor(old, right),
+                    _ => unreachable!(),
+                });
             }
-        };
-        let old = self.atomic_rmw(address, target_ty, rmw_op, right)?;
-        let result = match op {
-            BinaryOp::Add => self.builder.ins().iadd(old, right),
-            BinaryOp::Subtract => self.builder.ins().isub(old, right),
-            BinaryOp::BitAnd => self.builder.ins().band(old, right),
-            BinaryOp::BitOr => self.builder.ins().bor(old, right),
-            BinaryOp::BitXor => self.builder.ins().bxor(old, right),
-            _ => unreachable!(),
-        };
+        }
+
+        let (_, result) = self.atomic_cas_update(address, target_ty, |this, old| {
+            this.compound_value(op, op_ty, target_ty, old, right, right_ty, at)
+        })?;
         Ok(result)
     }
 

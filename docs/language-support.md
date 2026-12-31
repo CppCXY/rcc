@@ -92,13 +92,16 @@ are propagated through objects, pointers, members, and memory accesses.
   aggregate accesses use volatile memory flags.
 - `_Atomic` is accepted as a type specifier (`_Atomic int`, `_Atomic(int)`) or
   qualifier (`int * _Atomic`). Scalar atomic loads and stores use target atomic
-  instructions. Atomic integer and pointer compound assignments and increments
-  use atomic read-modify-write operations for `+`, `-`, `&`, `|`, and `^`.
-  Floating-point atomic objects support atomic loads and stores, but not
-  compound assignment. Atomic aggregates, atomic bit-fields, and floating-point
-  or Boolean atomic increment/compound operations are rejected with an explicit
-  diagnostic. GCC `__atomic_*`/`__sync_*` builtins and the library wrappers in
-  `stdatomic.h` are not implemented.
+  instructions. Atomic integer objects support the complete set of arithmetic,
+  bitwise, and shift compound assignments, and atomic pointer objects support
+  compound addition and subtraction. Atomic integer and pointer increments use
+  native read-modify-write operations; multiplication, division, shifts, and the
+  other operations use compare-exchange loops. Atomic `float` and `double`
+  objects support arithmetic compound assignments and increment/decrement, and
+  `_Atomic _Bool` supports increment/decrement and compound assignment. Atomic
+  aggregates, atomic bit-fields, and atomic `long double` are rejected with an
+  explicit diagnostic. GCC `__atomic_*`/`__sync_*` builtins and the library
+  wrappers in `stdatomic.h` are not implemented.
 - `_Thread_local` objects use the target TLS model on Windows and Linux.
 - `_Alignas` is applied to globals, automatic locals, and record fields. It
   accepts an integer constant expression or a type name, and supports
@@ -128,9 +131,8 @@ The following limits apply to the current implementation:
   multidimensional VLA as a pointer (for example `a[i]` without the remaining
   subscripts) are not supported. Jumping into a VLA scope is not diagnosed.
 - **Atomic and thread-local details:** atomic objects are limited to scalar
-  integer, pointer, `float`, and `double` types. Atomic floating-point
-  compound assignment, atomic aggregates, atomic bit-fields, and atomic
-  Boolean increment/compound operations are rejected. Block-scope
+  integer, pointer, `float`, and `double` types. Atomic aggregates, atomic
+  bit-fields, and atomic `long double` are not supported. Block-scope
   `_Thread_local` objects must also be `static` or `extern`.
 - **String encodings:** adjacent string literals with different encodings are
   rejected. In C23 modes `u8` uses an unsigned 8-bit element type rather than a

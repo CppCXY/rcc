@@ -17,7 +17,7 @@ impl Emitter<'_, '_> {
         Ok(self.builder.ins().load(ir_ty, mem_flags, address, offset))
     }
 
-    fn atomic_storage_type(&self, ir_ty: ir::Type) -> Result<ir::Type, String> {
+    pub(super) fn atomic_storage_type(&self, ir_ty: ir::Type) -> Result<ir::Type, String> {
         match ir_ty {
             types::F32 => Ok(types::I32),
             types::F64 => Ok(types::I64),

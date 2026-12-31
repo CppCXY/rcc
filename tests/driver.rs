@@ -2184,10 +2184,16 @@ __declspec(dllimport) int __stdcall CloseHandle(HANDLE);
 
 struct Box {
     _Atomic int value;
+    _Atomic double ratio;
+};
+
+struct BoolFlags {
+    _Bool value : 1;
 };
 
 static _Thread_local int thread_value = 5;
 static _Atomic long atomic_counter;
+static _Atomic double real_counter;
 static _Atomic unsigned long thread_result;
 
 static DWORD __stdcall worker(LPVOID argument) {
@@ -2200,6 +2206,13 @@ static DWORD __stdcall worker(LPVOID argument) {
     return 0;
 }
 
+static DWORD __stdcall real_worker(LPVOID argument) {
+    (void)argument;
+    for (int i = 0; i < 50000; i++)
+        real_counter += 1.0;
+    return 0;
+}
+
 int main(void) {
     _Atomic int value = 1;
     value = 2;
@@ -2209,20 +2222,95 @@ int main(void) {
     value ^= 1;
     if (value != 6)
         return 1;
+
+    _Atomic int arithmetic = 5;
+    arithmetic *= 3;
+    arithmetic /= 2;
+    arithmetic %= 5;
+    arithmetic <<= 3;
+    arithmetic >>= 1;
+    arithmetic &= 6;
+    arithmetic |= 1;
+    arithmetic ^= 3;
+    if (arithmetic != 2)
+        return 9;
+
+    _Atomic unsigned char small = 250;
+    small += 10;
+    small /= 3;
+    small <<= 9;
+    if (small != 0)
+        return 10;
+
     _Atomic double real = 2.5;
     real = 3.5;
-    if (real != 3.5)
-        return 2;
+    real += 1.5;
+    real *= 2.0;
+    real -= 0.5;
+    real /= 2.0;
+    double previous = real++;
+    double current = --real;
+    if (previous != 4.75 || current != 4.75 || real != 4.75)
+        return 11;
+
+    _Atomic float single = 1.5f;
+    single += 0.5f;
+    single *= 3.0f;
+    single--;
+    single /= 2.0;
+    if (single != 2.5f)
+        return 12;
+
+    _Atomic _Bool flag = 0;
+    _Bool previous_flag = flag++;
+    if (previous_flag != 0 || flag != 1)
+        return 13;
+    previous_flag = flag--;
+    if (previous_flag != 1 || flag != 0)
+        return 14;
+    previous_flag = flag--;
+    if (previous_flag != 0 || flag != 1)
+        return 15;
+    flag += 1;
+    flag -= 2;
+    if (!flag)
+        return 16;
+    flag *= 0;
+    if (flag)
+        return 17;
+
+    _Bool plain = 0;
+    plain--;
+    if (!plain)
+        return 18;
+    _Bool plain_before = plain--;
+    if (!plain_before || plain)
+        return 19;
+    struct BoolFlags flags = { .value = 0 };
+    flags.value--;
+    if (!flags.value)
+        return 20;
+
+    float plain_single = 2.0f;
+    plain_single--;
+    double plain_double = 2.0;
+    plain_double--;
+    long double plain_long = 2.0L;
+    plain_long--;
+    if (plain_single != 1.0f || plain_double != 1.0 || plain_long != 1.0L)
+        return 24;
+
     int values[3] = { 10, 11, 12 };
     int * _Atomic pointer = values;
     pointer++;
     pointer += 1;
     if (pointer[0] != 12)
         return 3;
-    struct Box box = { .value = 4 };
+    struct Box box = { .value = 4, .ratio = 3.0 };
     box.value += 2;
     box.value++;
-    if (box.value != 7)
+    box.ratio *= 2.0;
+    if (box.value != 7 || box.ratio != 6.0)
         return 4;
     static _Thread_local int block_value = 5;
     block_value += 1;
@@ -2237,6 +2325,19 @@ int main(void) {
     CloseHandle(thread);
     if (thread_value != 1 || atomic_counter != 200000 || thread_result != 5042)
         return 8;
+
+    HANDLE real_threads[2];
+    real_threads[0] = CreateThread(0, 0, real_worker, 0, 0, 0);
+    real_threads[1] = CreateThread(0, 0, real_worker, 0, 0, 0);
+    if (real_threads[0] == 0 || real_threads[1] == 0)
+        return 21;
+    for (int i = 0; i < 2; i++) {
+        if (WaitForSingleObject(real_threads[i], 0xffffffffUL) != 0)
+            return 22;
+        CloseHandle(real_threads[i]);
+    }
+    if (real_counter != 100000.0)
+        return 23;
     return 0;
 }
 "#,
@@ -2346,18 +2447,6 @@ fn rejects_invalid_uses_of_the_added_syntax() {
         (
             "struct S { int x; }; _Atomic struct S value; int main(void) { return 0; }\n",
             "_Atomic is only supported for scalar types",
-        ),
-        (
-            "_Atomic int value; int main(void) { value *= 2; return value; }\n",
-            "atomic compound assignment supports +, -, &, |, and ^",
-        ),
-        (
-            "int main(void) { _Atomic double value = 1.0; value += 1.0; return 0; }\n",
-            "atomic compound assignment is only supported for integer and pointer types",
-        ),
-        (
-            "int main(void) { _Atomic _Bool value = 0; value++; return value; }\n",
-            "atomic increment of this type is not supported",
         ),
         (
             "int main(void) { _Thread_local int value = 1; return value; }\n",
