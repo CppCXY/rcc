@@ -173,7 +173,8 @@ not the Windows-only integration target.
 ### Build workflow
 
 [.github/workflows/build.yml](../.github/workflows/build.yml) runs on manual
-dispatch and on pushes of `v*` tags. It builds release binaries with
+dispatch and on pushes of `v*` tags. It builds release binaries for the two
+supported x64 targets with
 `cargo build --release --locked --target <target>` and uploads them as workflow
 artifacts:
 
@@ -182,7 +183,17 @@ artifacts:
 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `rcc-linux-x64` | `target/x86_64-unknown-linux-gnu/release/rcc` |
 | `windows-latest` | `x86_64-pc-windows-msvc` | `rcc-windows-x64` | `target/x86_64-pc-windows-msvc/release/rcc.exe` |
 
-The workflow uploads build artifacts; it does not create a GitHub Release.
+On a `v*` tag push, a release job downloads both artifacts and creates or
+updates the GitHub Release for that tag. The release assets are:
+
+| Release asset | Built from |
+| --- | --- |
+| `rcc-linux-x64` | the Linux x64 artifact |
+| `rcc-windows-x64.exe` | the Windows x64 artifact |
+
+Manual dispatch only uploads workflow artifacts; it does not create a GitHub
+Release. The build workflow currently publishes only the Linux x64 and Windows
+x64 targets.
 
 ### Publish workflow
 
@@ -195,5 +206,5 @@ published package is named `rcc-rs` and installs an executable named `rcc`.
 Before the first release, create a crates.io API token with publish permission
 and add it as the `CARGO_REGISTRY_TOKEN` repository secret. Crate versions are
 immutable: bump the `Cargo.toml` version, commit it, push a tag such as
-`v0.1.0`, and let the workflow publish that exact tag. The workflow does not
-create a GitHub Release.
+`v0.1.0`, and let the workflow publish that exact tag. GitHub Release binaries
+are handled separately by the Build workflow.
