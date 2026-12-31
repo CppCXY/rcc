@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cpp_parser::{
     CppParser, CppSyntaxTree, CppTokenData, CppTokenKind, Dialect, LexerConfig, ParserConfig,
-    features, lex,
+    SymbolTable, features, lex,
 };
 use cpp_toolchain::guards::Guard as IncludeGuard;
 use cpp_toolchain::{
@@ -162,9 +162,24 @@ impl Frontend {
     /// original unit. Callers preserve source offsets in the synthetic text so
     /// diagnostics continue to point at the original file.
     pub(crate) fn parse_synthetic(&self, text: &str) -> CppSyntaxTree {
-        let parser_config = ParserConfig::default()
+        self.parse_synthetic_with_symbols(text, None)
+    }
+
+    /// Parse a synthetic fragment with optional knowledge about the names in
+    /// scope. The parser uses that table to reject declarations whose leading
+    /// name is already known to be a function or an object, and to recognize
+    /// typedef names in casts and `sizeof`.
+    pub(crate) fn parse_synthetic_with_symbols(
+        &self,
+        text: &str,
+        symbols: Option<&dyn SymbolTable>,
+    ) -> CppSyntaxTree {
+        let mut parser_config = ParserConfig::default()
             .with_language(features::LanguageConfig::new().with_standard(self.standard.features()))
             .with_dialect(Dialect::Gnu);
+        if let Some(symbols) = symbols {
+            parser_config = parser_config.with_symbol_table(symbols);
+        }
         CppParser::parse(text, parser_config)
     }
 

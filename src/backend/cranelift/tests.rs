@@ -482,6 +482,27 @@ return jumped == 7 ? 0 : 3;
 }
 
 #[test]
+fn recovers_call_parsed_as_parenthesized_pointer_declaration() {
+    let object = compile_linux(
+        r#"
+typedef unsigned long size_t;
+
+static int consume(int value) {
+    return value;
+}
+
+int entry(int input) {
+    int *pointer = &input;
+    consume(*pointer);
+    consume((int)(size_t)*pointer);
+    return consume(input);
+}
+"#,
+    );
+    assert!(!object.is_empty());
+}
+
+#[test]
 #[ignore = "requires a local Linux sysroot and RCC_TEST_LUA_SRC"]
 fn compiles_lua_linux_sources_when_a_fixture_is_configured() {
     let Some(include_paths) = fixture_include_paths() else {

@@ -1,10 +1,10 @@
 use crate::ir;
-use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
+use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode, SymbolKind, SymbolMap};
 
 use super::decl::ArrayBound;
 use super::{
-    Lowerer, Scope, StmtKind, SwitchContext, Tok, all_tokens, child, children, direct_tokens,
-    identifier, is_kind, is_trivia, offset, single_child,
+    Lowerer, Scope, StmtKind, SwitchContext, Symbol, Tok, all_tokens, child, children,
+    direct_tokens, identifier, is_kind, is_trivia, offset, single_child,
 };
 use crate::ir::types::TypeKind;
 use crate::ir::{ExprId, Initializer, Local, LocalStorage, StmtId};
@@ -21,6 +21,10 @@ impl Lowerer<'_> {
                 }
                 if let Some(call) = self.misparsed_call_declaration(node) {
                     let expression = call?;
+                    return Ok(self.add_stmt(StmtKind::Expr(expression), at));
+                }
+                if let Some(expression) = self.misparsed_declaration_expression(node) {
+                    let expression = expression?;
                     return Ok(self.add_stmt(StmtKind::Expr(expression), at));
                 }
                 self.local_declaration(node)
@@ -628,6 +632,124 @@ impl Lowerer<'_> {
         Some(self.resolve_identifier(&name, &named))
     }
 
+    /// A declaration whose leading name is already known to be a function or
+    /// an object cannot be a declaration. The parser still produces that
+    /// shape for calls such as `file_uncompress(*argv);`, interpreting the
+    /// arguments as a parenthesized pointer declarator. Reparse the statement
+    /// as an initializer expression, which forces the expression grammar, and
+    /// give the parser the names the lowerer knows so typedef casts remain
+    /// unambiguous. The synthetic prefix occupies source bytes before the
+    /// statement, keeping every expression token at its original offset.
+    fn misparsed_declaration_expression(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Option<Result<ExprId, String>> {
+        let specs = child(node, K::DeclSpecifierSeq)?;
+        if direct_tokens(&specs).any(|token| !is_trivia(&token)) {
+            return None;
+        }
+        let mut specifiers = specs.children();
+        let named = specifiers.next()?;
+        if specifiers.next().is_some() || !is_kind(&named, K::NamedType) {
+            return None;
+        }
+        let name = identifier(&named)?;
+        if !self.declaration_leading_name_is_ordinary(&name) {
+            return None;
+        }
+        Some(self.reparse_declaration_as_expression(node))
+    }
+
+    fn declaration_leading_name_is_ordinary(&self, name: &str) -> bool {
+        for scope in self.scopes.iter().rev() {
+            if scope.vars.contains_key(name) || scope.constants.contains_key(name) {
+                return true;
+            }
+            if scope.typedefs.contains_key(name) {
+                return false;
+            }
+        }
+        self.symbols.contains_key(name)
+            || self.system_functions.contains_key(name)
+            || self.system_variables.contains_key(name)
+    }
+
+    fn parser_symbols(&self) -> SymbolMap {
+        let mut symbols = SymbolMap::new();
+        for name in self.system_functions.keys() {
+            symbols.insert(name, SymbolKind::Function);
+        }
+        for name in self.system_variables.keys() {
+            symbols.insert(name, SymbolKind::Variable);
+        }
+        for (name, symbol) in &self.symbols {
+            let kind = match symbol {
+                Symbol::Function(_) => SymbolKind::Function,
+                Symbol::Global(_) => SymbolKind::Variable,
+            };
+            symbols.insert(name, kind);
+        }
+        for scope in &self.scopes {
+            for name in scope.typedefs.keys() {
+                symbols.insert(name, SymbolKind::Type);
+            }
+            for name in scope.vars.keys().chain(scope.constants.keys()) {
+                symbols.insert(name, SymbolKind::Variable);
+            }
+        }
+        symbols
+    }
+
+    fn reparse_declaration_as_expression(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Result<ExprId, String> {
+        const PREFIX: &str = "int x=";
+        let start = offset(node);
+        let end = usize::from(node.text_range().end());
+        let source = self.frontend.text.as_bytes();
+        let prefix_start = start.checked_sub(PREFIX.len()).ok_or_else(|| {
+            self.error(
+                node,
+                "statement is too close to the start of the file to recover as an expression",
+            )
+        })?;
+        if end > source.len() || end < start {
+            return Err(self.error(node, "invalid source range while recovering an expression"));
+        }
+        let mut synthetic = vec![b' '; end];
+        synthetic[prefix_start..start].copy_from_slice(PREFIX.as_bytes());
+        synthetic[start..end].copy_from_slice(&source[start..end]);
+        let synthetic = String::from_utf8(synthetic).map_err(|_| {
+            self.error(
+                node,
+                "invalid source encoding while recovering an expression",
+            )
+        })?;
+
+        let symbols = self.parser_symbols();
+        let tree = self
+            .frontend
+            .parse_synthetic_with_symbols(&synthetic, Some(&symbols));
+        if let Some(error) = tree.get_errors().first() {
+            return Err(self.error(
+                node,
+                format!("failed to parse recovered expression: {}", error.message),
+            ));
+        }
+        let initializer = find_initializer(tree.get_red_root().clone()).ok_or_else(|| {
+            self.error(
+                node,
+                "recovered expression was not parsed as an initializer",
+            )
+        })?;
+        let expression = initializer
+            .children()
+            .last()
+            .ok_or_else(|| self.error(node, "recovered initializer has no expression"))?;
+        self.expression(&expression)
+    }
+
     fn if_statement(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {
         let condition_node =
             child(node, K::ParenExpr).ok_or_else(|| self.error(node, "if has no condition"))?;
@@ -933,4 +1055,16 @@ fn rvalue_expr(lowerer: &mut Lowerer<'_>, expression: ExprId) -> ExprId {
     };
     let offset = lowerer.expr_offset(expression);
     lowerer.add_expr(ir::ExprKind::Decay(expression), decayed, offset)
+}
+
+fn find_initializer(node: CppSyntaxNode) -> Option<CppSyntaxNode> {
+    if is_kind(&node, K::Initializer) {
+        return Some(node);
+    }
+    for child in node.children() {
+        if let Some(found) = find_initializer(child) {
+            return Some(found);
+        }
+    }
+    None
 }
