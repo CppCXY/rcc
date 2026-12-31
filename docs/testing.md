@@ -100,6 +100,8 @@ files. Set the following environment variables and run the ignored tests:
 RCC_TEST_LINUX_SYSROOT=/path/to/sysroot \
 RCC_TEST_GCC_INCLUDE=/path/to/sysroot/usr/lib/gcc/x86_64-linux-gnu/12/include \
 RCC_TEST_LUA_SRC=/path/to/lua-5.5.0/src \
+RCC_TEST_ZLIB_SRC=/path/to/zlib-1.4 \
+RCC_TEST_ZLIB_OBJECT_DIR=/path/to/zlib-objects \
 cargo test -- --ignored
 ```
 
@@ -111,6 +113,13 @@ cargo test -- --ignored
   them.
 - `RCC_TEST_LUA_OBJECT_DIR` optionally saves each compiled Lua object file for
   later inspection or manual linking.
+- `RCC_TEST_ZLIB_SRC` additionally enables compilation of zlib's 15 library
+  sources and its `test/example.c`, `test/minigzip.c`, and `test/infcover.c`
+  programs for Linux. The test passes `HAVE_UNISTD_H=1`, which zlib's
+  `configure` would record in `zconf.h`, and compiles the sources to ELF
+  objects without linking or executing them.
+- `RCC_TEST_ZLIB_OBJECT_DIR` optionally saves each compiled zlib object file
+  for later inspection or manual linking.
 - `RCC_TEST_KEEP_ELF` optionally writes ELF objects from the cross-target
   object tests to a file for inspection.
 

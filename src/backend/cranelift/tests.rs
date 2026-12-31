@@ -503,6 +503,70 @@ int entry(int input) {
 }
 
 #[test]
+#[ignore = "requires a local Linux sysroot and RCC_TEST_ZLIB_SRC"]
+fn compiles_zlib_linux_sources_when_a_fixture_is_configured() {
+    let Some(mut include_paths) = fixture_include_paths() else {
+        return;
+    };
+    let Some(zlib_source) = std::env::var_os("RCC_TEST_ZLIB_SRC") else {
+        return;
+    };
+    let zlib_source = PathBuf::from(zlib_source);
+    include_paths.push(zlib_source.clone());
+    let object_directory = std::env::var_os("RCC_TEST_ZLIB_OBJECT_DIR").map(PathBuf::from);
+    let mut options = ParseOptions::default();
+    // configure writes this into zconf.h on Linux; gzlib.c then sees lseek and
+    // SEEK_* through unistd.h.
+    options
+        .macro_ops
+        .push(MacroOp::Define("HAVE_UNISTD_H=1".into()));
+
+    let mut sources: Vec<_> = std::fs::read_dir(&zlib_source)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "c"))
+        .collect();
+    for name in ["example.c", "minigzip.c", "infcover.c"] {
+        sources.push(zlib_source.join("test").join(name));
+    }
+    sources.sort();
+
+    let mut failures = Vec::new();
+    let mut compiled = 0;
+    for source in &sources {
+        match try_compile_linux_path(source, include_paths.clone(), &options) {
+            Ok(object) => {
+                compiled += 1;
+                if let Some(directory) = &object_directory {
+                    std::fs::create_dir_all(directory).unwrap();
+                    let name = source.file_stem().unwrap().to_os_string();
+                    let output = directory.join(name).with_extension("o");
+                    std::fs::write(output, object).unwrap();
+                }
+            }
+            Err(error) => failures.push(format!("{}: {error}", source.display())),
+        }
+    }
+    eprintln!(
+        "compiled {compiled} of {} zlib Linux sources",
+        sources.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} zlib sources failed:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(compiled >= 18);
+}
+
+#[test]
 #[ignore = "requires a local Linux sysroot and RCC_TEST_LUA_SRC"]
 fn compiles_lua_linux_sources_when_a_fixture_is_configured() {
     let Some(include_paths) = fixture_include_paths() else {
