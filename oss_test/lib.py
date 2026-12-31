@@ -2,18 +2,20 @@
 """Shared helpers for rcc ecosystem test suites.
 
 This module intentionally uses only the Python standard library. Suites use it
-for reproducible downloads, archive extraction, compiler/linker logs, building
-rcc, and work-directory management.
+for reproducible downloads, archive extraction, streamed command output,
+building rcc, and work-directory management.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -190,14 +192,18 @@ def prepare_work_dir(repo_root: Path, work_dir: Path, *, clean: bool) -> Path:
 def build_rcc(repo_root: Path) -> Path:
     """Build the current rcc checkout and return the release executable."""
     print("building   rcc (cargo build --release --locked)", flush=True)
+    started = time.monotonic()
     try:
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked"], cwd=repo_root, check=True
+        completed = run_streamed(
+            ["cargo", "build", "--release", "--locked"], cwd=repo_root
         )
     except FileNotFoundError as error:
         raise RuntimeError(
             "cargo was not found on PATH; install Rust or pass --rcc PATH"
         ) from error
+    if completed.returncode != 0:
+        raise subprocess.CalledProcessError(completed.returncode, completed.args)
+    print(f"rcc build time: {time.monotonic() - started:.2f} s", flush=True)
     executable = repo_root / "target" / "release" / (
         "rcc.exe" if os.name == "nt" else "rcc"
     )
@@ -231,24 +237,69 @@ def run_command(
     )
 
 
-def save_log(
-    path: Path, command: list[str], output: str, note: str | None = None
-) -> None:
-    """Save the command, optional note, and captured output to a log file."""
-    command_line = subprocess.list2cmdline(command)
-    header = f"$ {command_line}\n"
-    if note is not None:
-        header += f"# {note}\n"
-    with path.open("w", encoding="utf-8", newline="\n") as log:
-        log.write(f"{header}\n{output}")
+def format_command(command: list[str]) -> str:
+    """Format a command line for display on the host platform."""
+    if os.name == "nt":
+        return subprocess.list2cmdline(command)
+    return shlex.join(command)
 
 
-def print_output_tail(output: str, lines: int) -> None:
-    """Print the final ``lines`` lines of captured command output."""
-    for line in output.splitlines()[-lines:]:
-        if len(line) > 240:
-            line = line[:120] + " ... " + line[-120:]
-        print(f"  {line}")
+def run_streamed(
+    command: list[str],
+    cwd: Path | None = None,
+    *,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command, streaming combined stdout/stderr to stdout as it arrives.
+
+    The complete output is still returned in ``CompletedProcess.stdout`` so
+    callers can validate success markers without writing a log file.
+    """
+    print(f"$ {format_command(command)}", flush=True)
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    chunks: list[str] = []
+
+    def consume_output() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            chunks.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    reader = threading.Thread(target=consume_output, name="oss-test-output")
+    reader.start()
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        returncode = process.wait()
+        reader.join()
+        if process.stdout is not None:
+            process.stdout.close()
+        if chunks and not chunks[-1].endswith("\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        raise subprocess.TimeoutExpired(
+            command, timeout, output="".join(chunks)
+        ) from None
+    reader.join()
+    if process.stdout is not None:
+        process.stdout.close()
+    if chunks and not chunks[-1].endswith("\n"):
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return subprocess.CompletedProcess(
+        command, returncode, "".join(chunks), None
+    )
 
 
 def describe_rcc(rcc: Path) -> str:

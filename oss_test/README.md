@@ -3,7 +3,7 @@
 This directory contains optional ecosystem tests that build open-source C
 projects with rcc and run their own test suites. Lua is the first suite; the
 runner is structured so that more projects can be added without duplicating
-download, extraction, logging, or compiler-build code.
+download, extraction, output streaming, or compiler-build code.
 
 ## Quick start
 
@@ -25,8 +25,17 @@ each suite.
 The default base work directory is `target/oss_test`; each suite uses a
 subdirectory named after itself. The Lua suite therefore defaults to
 `target/oss_test/lua`, the same directory used by its standalone runner.
-Downloads, extracted sources, logs, and built test programs are cached there.
-Every download is pinned to a SHA-256 checksum.
+Downloads, extracted sources, and built test programs are cached there. Every
+download is pinned to a SHA-256 checksum. Build and test output is streamed
+directly to stdout; no log files are written.
+
+## Output and timing
+
+Each build or test command is printed with its full combined stdout/stderr as
+it runs. The runner also prints stage durations: `rcc build time`, per-suite
+build and test times, and the overall `Total time`. Lua reports its own
+`Lua build time`, `Lua test time`, and `Lua total time`, including the complete
+upstream test output.
 
 ## Options
 
@@ -35,7 +44,7 @@ Every download is pinned to a SHA-256 checksum.
 | `SUITE ...` | Run only the listed suites, in the given order (default: all). |
 | `--list` | List registered suites and exit. |
 | `--rcc PATH` | Use an existing rcc executable instead of building the current source. |
-| `--work-dir PATH` | Base cache, build, and log directory; suites use subdirectories. |
+| `--work-dir PATH` | Base cache and build directory; suites use subdirectories. |
 | `--clean` | Remove the whole base work directory before running. |
 | `--timeout SECONDS` | Timeout passed to each suite's test run (default: 600). |
 
@@ -47,7 +56,7 @@ scope.
 
 ```text
 oss_test/
-  lib.py             shared download, extraction, logging, and rcc build helpers
+  lib.py             shared download, extraction, output, and rcc build helpers
   run.py             main entry point and suite registry
   __main__.py        support for `python -m oss_test`
   tests/             unit tests for the runner and shared library
@@ -61,8 +70,8 @@ upstream project:
 - `download_verified` and `github_archive_url`/`download_github_archive` for
   pinned downloads with retry and SHA-256 verification;
 - `extract_archive` and `ensure_extracted` for safe cached tar extraction;
-- `run_command`, `save_log`, and `print_output_tail` for command execution and
-  logs;
+- `run_command`, `run_streamed`, and `format_command` for command execution and
+  live output streaming;
 - `build_rcc`, `resolve_rcc`, and `describe_rcc` for the compiler under test;
 - `prepare_work_dir` and `host_platform` for common environment handling.
 

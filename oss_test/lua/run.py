@@ -14,6 +14,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,9 +53,6 @@ RELEASES = {
 }
 DEFAULT_VERSION = "5.5.0"
 SUCCESS_MARKER = "final OK !!!"
-WINDOWS_TEST_NOTE = (
-    "native Windows: files.lua skipped by the harness because it depends on POSIX /dev devices"
-)
 
 
 def prepare_windows_tests(tests_dir: Path, work_dir: Path, version: str) -> Path:
@@ -84,9 +82,7 @@ def prepare_windows_tests(tests_dir: Path, work_dir: Path, version: str) -> Path
     return adapted_dir
 
 
-def build_lua(
-    rcc: Path, source_dir: Path, build_dir: Path, log_path: Path, platform: str
-) -> Path:
+def build_lua(rcc: Path, source_dir: Path, build_dir: Path, platform: str) -> Path:
     executable = build_dir / ("lua.exe" if platform == "windows" else "lua")
     sources = sorted(
         path for path in (source_dir / "src").glob("*.c") if path.name != "luac.c"
@@ -103,16 +99,15 @@ def build_lua(
         command.extend(["-lm", "-ldl"])
 
     print(f"building   Lua ({len(sources)} source files)", flush=True)
-    completed = lib.run_command(command)
-    lib.save_log(log_path, command, completed.stdout)
+    started = time.monotonic()
+    completed = lib.run_streamed(command)
     if completed.returncode != 0:
-        lib.print_output_tail(completed.stdout, 80)
         raise RuntimeError(
-            f"rcc failed to build Lua (exit code {completed.returncode}); "
-            f"full build log: {log_path}"
+            f"rcc failed to build Lua (exit code {completed.returncode})"
         )
     if not executable.is_file():
         raise RuntimeError(f"rcc reported success but did not create {executable}")
+    print(f"Lua build time: {time.monotonic() - started:.2f} s", flush=True)
     return executable
 
 
@@ -127,47 +122,29 @@ def check_lua_version(lua: Path, version: str) -> None:
     print(f"           {output.splitlines()[0] if output else 'Lua ' + version}")
 
 
-def run_test_suite(
-    lua: Path, tests_dir: Path, log_path: Path, timeout: float, note: str | None = None
-) -> None:
+def run_test_suite(lua: Path, tests_dir: Path, timeout: float) -> None:
     command = [str(lua), "-e", "_U=true", "all.lua"]
     print(f"testing    Lua basic upstream suite ({tests_dir})", flush=True)
+    started = time.monotonic()
     try:
-        completed = subprocess.run(
-            command,
-            cwd=tests_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as error:
-        output = error.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", "replace")
-        lib.save_log(log_path, command, output, note)
-        lib.print_output_tail(output, 80)
+        completed = lib.run_streamed(command, cwd=tests_dir, timeout=timeout)
+    except subprocess.TimeoutExpired:
         raise RuntimeError(
-            f"Lua basic test suite timed out after {timeout:g} seconds; log: {log_path}"
+            f"Lua basic test suite timed out after {timeout:g} seconds "
+            f"({time.monotonic() - started:.2f} s elapsed)"
         ) from None
-    output = completed.stdout
-    lib.save_log(log_path, command, output, note)
     if completed.returncode != 0:
-        lib.print_output_tail(output, 80)
         raise RuntimeError(
-            f"Lua basic test suite failed with exit code {completed.returncode}; "
-            f"full log: {log_path}"
+            f"Lua basic test suite failed with exit code {completed.returncode} "
+            f"({time.monotonic() - started:.2f} s elapsed)"
         )
-    if SUCCESS_MARKER not in output:
-        lib.print_output_tail(output, 80)
+    if SUCCESS_MARKER not in completed.stdout:
         raise RuntimeError(
             f"Lua basic test suite exited successfully but did not print "
-            f"'{SUCCESS_MARKER}'; full log: {log_path}"
+            f"'{SUCCESS_MARKER}'"
         )
     print(f"           {SUCCESS_MARKER}")
-    print(f"log        {log_path}")
+    print(f"Lua test time: {time.monotonic() - started:.2f} s", flush=True)
 
 
 def register_arguments(parser: argparse.ArgumentParser) -> None:
@@ -195,6 +172,7 @@ def run_suite(
     if release is None:
         raise RuntimeError(f"unsupported Lua version: {version}")
     platform = lib.host_platform()
+    started = time.monotonic()
 
     downloads = work_dir / "downloads"
     source_archive = downloads / f"lua-{version}.tar.gz"
@@ -202,9 +180,7 @@ def run_suite(
     source_dir = work_dir / f"lua-{version}"
     tests_dir = work_dir / f"lua-{version}-tests"
     build_dir = work_dir / "build"
-    log_dir = work_dir / "logs"
     build_dir.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
 
     lib.download_verified(release.source_url, source_archive, release.source_sha256)
     lib.download_verified(release.tests_url, tests_archive, release.tests_sha256)
@@ -221,19 +197,18 @@ def run_suite(
         ("all.lua", "math.lua", "constructs.lua"),
     )
     test_dir = tests_dir
-    test_note = None
     if platform == "windows":
         test_dir = prepare_windows_tests(tests_dir, work_dir, version)
-        test_note = WINDOWS_TEST_NOTE
 
-    lua = build_lua(rcc, source_dir, build_dir, log_dir / "lua-build.log", platform)
+    lua = build_lua(rcc, source_dir, build_dir, platform)
     check_lua_version(lua, version)
-    run_test_suite(lua, test_dir, log_dir / "basic-tests.log", args.timeout, test_note)
+    run_test_suite(lua, test_dir, args.timeout)
 
     skipped = " (files.lua skipped on Windows)" if platform == "windows" else ""
     print(
         f"\nPASS: Lua {version} built with rcc and passed the upstream basic test suite{skipped}."
     )
+    print(f"Lua total time: {time.monotonic() - started:.2f} s", flush=True)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -242,6 +217,7 @@ def run(args: argparse.Namespace) -> int:
     if args.lua_version not in RELEASES:
         raise RuntimeError(f"unsupported Lua version: {args.lua_version}")
 
+    started = time.monotonic()
     repo_root = lib.repo_root()
     work_dir = (
         Path(args.work_dir).expanduser()
@@ -256,6 +232,7 @@ def run(args: argparse.Namespace) -> int:
     rcc = lib.resolve_rcc(repo_root, args.rcc)
     print(f"rcc        {lib.describe_rcc(rcc)}")
     run_suite(repo_root, rcc, work_dir, args)
+    print(f"Total time: {time.monotonic() - started:.2f} s", flush=True)
     return 0
 
 

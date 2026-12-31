@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,6 +49,42 @@ class LibraryTests(unittest.TestCase):
             prepared = lib.prepare_work_dir(repository, work_dir, clean=False)
             self.assertEqual(prepared, work_dir.resolve())
             self.assertTrue(prepared.is_dir())
+
+    def test_run_streamed_prints_and_captures_combined_output(self) -> None:
+        script = (
+            "import sys; print('stdout line'); "
+            "print('stderr line', file=sys.stderr)"
+        )
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            completed = lib.run_streamed([sys.executable, "-c", script])
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("stdout line", completed.stdout)
+        self.assertIn("stderr line", completed.stdout)
+        self.assertIn("stdout line", printed.getvalue())
+        self.assertIn("stderr line", printed.getvalue())
+
+    def test_run_streamed_preserves_failure_status(self) -> None:
+        script = (
+            "import sys; print('before failure'); "
+            "print('diagnostic', file=sys.stderr); raise SystemExit(7)"
+        )
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            completed = lib.run_streamed([sys.executable, "-c", script])
+        self.assertEqual(completed.returncode, 7)
+        self.assertIn("before failure", completed.stdout)
+        self.assertIn("diagnostic", completed.stdout)
+        self.assertIn("diagnostic", printed.getvalue())
+
+    def test_run_streamed_supports_timeout(self) -> None:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                lib.run_streamed(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    timeout=0.2,
+                )
 
 
 if __name__ == "__main__":

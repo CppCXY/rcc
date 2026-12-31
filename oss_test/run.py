@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -111,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --timeout must be greater than zero", file=sys.stderr)
         return 1
 
+    started = time.monotonic()
     repo = lib.repo_root()
     base_work_dir = (
         Path(args.work_dir).expanduser()
@@ -131,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"work dir   {suite_work_dir}")
             suite.module.run_suite(repo, rcc, suite_work_dir, args)
         print(f"\nPASS: {len(selected)} OSS test suite(s) passed.")
+        print(f"Total time: {time.monotonic() - started:.2f} s", flush=True)
         return 0
     except subprocess.CalledProcessError as error:
         print(

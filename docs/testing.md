@@ -85,7 +85,9 @@ python3 -m unittest discover -s oss_test/tests -t . -v
 
 The [OSS Tests workflow](../.github/workflows/oss.yml) runs on
 `ubuntu-latest` only. It runs the Python unit tests and then all registered
-suites through the main entry point.
+suites through the main entry point. Suite build commands and complete test
+output are streamed directly to stdout together with stage and total timings;
+the runner does not create log files.
 
 ## Optional Linux fixtures
 

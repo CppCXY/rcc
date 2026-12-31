@@ -56,8 +56,10 @@ On Windows, use `py -3 oss_test/run.py lua` or
    Native Windows runs use a generated test copy with `files.lua` skipped; see
    [Native Windows adaptation](#native-windows-adaptation).
 
-On a failure, the tail of the output is printed and the full log is kept. The
-process exits with a non-zero status, so the script can be used as a validation
+The exact rcc command, compiler output, and complete test-suite output are
+streamed directly to stdout as they run. No log files are written. The runner
+prints the Lua build time, test time, and total suite time. On a failure, the
+process exits with a non-zero status so the script can be used as a validation
 step in CI.
 
 ## Test scope
@@ -83,9 +85,8 @@ On Windows, the harness therefore copies the extracted test tree to
 `lua-<version>-tests-windows/` and replaces the `dofile('files.lua')` line in the
 copy's `all.lua` with a comment. The downloaded archive and its verified
 extraction stay untouched, and every other test file runs unchanged. The
-adaptation is announced on the console, noted in the test log, and named in the
-final `PASS` line. Linux runs use the extracted suite directly without any
-patching.
+adaptation is announced on the console and named in the final `PASS` line.
+Linux runs use the extracted suite directly without any patching.
 
 ## Files and caching
 
@@ -99,14 +100,13 @@ target/oss_test/lua/
   lua-5.5.0-tests/         extracted test suite
   lua-5.5.0-tests-windows/ generated Windows test copy (files.lua skipped)
   build/lua.exe            interpreter built by rcc
-  logs/lua-build.log       exact rcc build command and compiler output
-  logs/basic-tests.log     exact test command and full suite output
 ```
 
 Downloads and extracted sources are reused while their checksums and expected
 files remain valid. The interpreter is rebuilt on every run so that it always
-reflects the current compiler. `--clean` removes the work directory and starts
-from fresh downloads.
+reflects the current compiler. Build and test output goes to stdout rather
+than to files in the work directory. `--clean` removes the work directory and
+starts from fresh downloads.
 
 ## Options
 
@@ -114,7 +114,7 @@ from fresh downloads.
 | --- | --- |
 | `--lua-version VERSION` | Lua release to test (default: `5.5.0`) |
 | `--rcc PATH` | Use an existing rcc executable instead of building the current source |
-| `--work-dir PATH` | Change the cache, build, and log directory |
+| `--work-dir PATH` | Change the cache and build directory |
 | `--clean` | Remove the work directory before running |
 | `--timeout SECONDS` | Timeout for the test suite (default: `600`) |
 
