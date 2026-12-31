@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use super::support::{
-    builtin_callee_name, builtin_type, compound_operator, node_identifier, parse_char_literal,
-    parse_float_literal, parse_int_literal, promote_integer, usual_arithmetic,
+    StringPrefix, builtin_callee_name, builtin_type, compound_operator, node_identifier,
+    parse_character_literal, parse_float_literal, parse_int_literal, promote_integer,
+    string_literal_info, usual_arithmetic,
 };
 use super::{
     LocalStorage, Lowerer, Symbol, Tok, all_tokens, child, direct_tokens, is_kind, is_trivia,
@@ -39,6 +42,7 @@ impl Lowerer<'_> {
             CppKind::Syntax(K::IndexExpr) => self.index_expression(node),
             CppKind::Syntax(K::MemberExpr | K::ArrowExpr) => self.member_expression(node),
             CppKind::Syntax(K::SizeofExpr) => self.sizeof_expression(node, false),
+            CppKind::Syntax(K::GenericSelectionExpr) => self.generic_selection_expression(node),
             _ => Err(self.error(node, format!("unsupported expression {:?}", node.kind()))),
         }
     }
@@ -51,14 +55,19 @@ impl Lowerer<'_> {
                 .iter()
                 .all(|token| token.kind() == CppKind::Token(Tok::StringLiteral))
         {
-            let mut bytes = Vec::new();
-            for token in &tokens {
-                super::support::decode_string(token.text(), &mut bytes)
-                    .map_err(|e| self.error(node, e))?;
+            let info = string_literal_info(node, self.platform.target().wchar_bytes)
+                .ok_or_else(|| self.error(node, "invalid string literal"))?
+                .map_err(|message| self.error(node, message))?;
+            let (element, element_size) = self.string_element_type(info.prefix)?;
+            if element_size != info.unit_size {
+                return Err(self.error(node, "string literal element size mismatch"));
             }
-            let len = bytes.len() + 1;
-            let char_ty = self.program.types.primitive(TypeKind::Char);
-            let ty = self.program.types.array_of(char_ty, Some(len));
+            let len = info.unit_count + 1;
+            let ty = self.program.types.array_of(element, Some(len));
+            let mut bytes = info.bytes;
+            if element_size > 1 {
+                bytes.resize(bytes.len() + element_size - 1, 0);
+            }
             return Ok(self.add_expr(ExprKind::String(bytes), ty, at));
         }
         if tokens.len() == 1 {
@@ -77,9 +86,13 @@ impl Lowerer<'_> {
                     return Ok(self.add_expr(ExprKind::Float(value), ty, at));
                 }
                 CppKind::Token(Tok::CharLiteral) => {
-                    let value =
-                        parse_char_literal(token.text()).map_err(|e| self.error(node, e))?;
-                    let ty = self.int_ty();
+                    let (value, prefix) =
+                        parse_character_literal(token.text(), self.platform.target().wchar_bytes)
+                            .map_err(|e| self.error(node, e))?;
+                    let ty = match prefix {
+                        Some(prefix) => self.string_element_type(prefix)?.0,
+                        None => self.int_ty(),
+                    };
                     return Ok(self.add_expr(ExprKind::Int(value), ty, at));
                 }
                 CppKind::Token(Tok::TrueKeyword) => {
@@ -111,6 +124,93 @@ impl Lowerer<'_> {
     fn identifier_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
         let name = super::identifier(node).ok_or_else(|| self.error(node, "invalid identifier"))?;
         self.resolve_identifier(&name, node)
+    }
+
+    fn generic_selection_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
+        let mut controlling_node = None;
+        let mut associations = Vec::new();
+        let mut pending_type = None;
+        let mut pending_default = false;
+        for element in node.children_with_tokens() {
+            if let Some(child) = element.as_node().cloned() {
+                if controlling_node.is_none() {
+                    controlling_node = Some(child);
+                } else if pending_type.is_some() || pending_default {
+                    associations.push((pending_type.take(), child));
+                    pending_default = false;
+                } else if is_kind(&child, K::TypeId) {
+                    pending_type = Some(child);
+                } else {
+                    return Err(self.error(
+                        &child,
+                        "generic association requires a type name or default",
+                    ));
+                }
+            } else if let Some(token) = element.as_token()
+                && token.kind() == CppKind::Token(Tok::DefaultKeyword)
+            {
+                pending_default = true;
+            }
+        }
+        let controlling_node =
+            controlling_node.ok_or_else(|| self.error(node, "generic selection has no value"))?;
+        if pending_type.is_some() || pending_default {
+            return Err(self.error(node, "generic association has no expression"));
+        }
+        if associations.is_empty() {
+            return Err(self.error(node, "generic selection has no associations"));
+        }
+        let controlling = self.expression(&controlling_node)?;
+        let controlling_ty = self.ty_of(controlling);
+        let controlling_ty = self.decay_type(controlling_ty).unwrap_or(controlling_ty);
+        let controlling_ty = self.program.types.without_qualifiers(controlling_ty);
+        let mut seen = HashSet::new();
+        let mut default_value = None;
+        let mut matched = None;
+        for (type_node, value_node) in associations {
+            let association_ty = if let Some(type_node) = type_node {
+                let ty = self.abstract_type(&type_node)?;
+                if !self.program.types.is_complete(ty) {
+                    return Err(
+                        self.error(&type_node, "generic association has an incomplete type")
+                    );
+                }
+                if !seen.insert(ty) {
+                    return Err(self.error(&type_node, "duplicate compatible generic association"));
+                }
+                Some(ty)
+            } else {
+                if default_value.is_some() {
+                    return Err(self.error(&value_node, "duplicate default generic association"));
+                }
+                None
+            };
+            let value = self.expression(&value_node)?;
+            let value = self.rvalue(value);
+            if let Some(ty) = association_ty {
+                if ty == controlling_ty {
+                    if matched.is_some() {
+                        return Err(
+                            self.error(&value_node, "duplicate compatible generic association")
+                        );
+                    }
+                    matched = Some(value);
+                }
+            } else {
+                default_value = Some(value);
+            }
+        }
+        let selected = match matched.or(default_value) {
+            Some(value) => value,
+            None => {
+                return Err(self.error(
+                    node,
+                    "generic selection has no compatible association or default",
+                ));
+            }
+        };
+        let ty = self.ty_of(selected);
+        Ok(self.add_expr(ExprKind::Rvalue(selected), ty, offset(node)))
     }
 
     pub(super) fn resolve_identifier(
@@ -183,6 +283,8 @@ impl Lowerer<'_> {
                 name: name.to_string(),
                 ty,
                 is_static: false,
+                is_thread_local: false,
+                align: None,
                 defined: false,
                 init: None,
                 offset: at_offset,
@@ -203,6 +305,27 @@ impl Lowerer<'_> {
             return Ok(self.add_expr(ExprKind::String(bytes), ty, at_offset));
         }
         Err(self.error(at, format!("unknown identifier {name}")))
+    }
+
+    fn string_element_type(&mut self, prefix: StringPrefix) -> Result<(TypeId, usize), String> {
+        let target = *self.platform.target();
+        let (kind, size) = match prefix {
+            StringPrefix::Narrow => (TypeKind::Char, 1),
+            StringPrefix::Utf8 => match self.frontend.standard() {
+                crate::frontend::CStandard::C23 => (TypeKind::UChar, 1),
+                _ => (TypeKind::Char, 1),
+            },
+            StringPrefix::Utf16 => (TypeKind::UShort, 2),
+            StringPrefix::Utf32 => (TypeKind::UInt, 4),
+            StringPrefix::Wide => match (target.wchar_bytes, target.wchar_signed) {
+                (2, false) => (TypeKind::UShort, 2),
+                (2, true) => (TypeKind::Short, 2),
+                (4, false) => (TypeKind::UInt, 4),
+                (4, true) => (TypeKind::Int, 4),
+                _ => return Err("unsupported wchar_t representation".into()),
+            },
+        };
+        Ok((self.program.types.primitive(kind), size))
     }
 
     fn unary_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
@@ -241,6 +364,23 @@ impl Lowerer<'_> {
             }
             CppKind::Token(Tok::Ampersand) => {
                 let operand = self.expression(&operand_node)?;
+                if let ExprKind::Local(local) = self.program.expr(operand).kind
+                    && self.program.locals[local].vla.is_some()
+                {
+                    return Err(self.error(
+                        &operand_node,
+                        "cannot take the address of a variable length array",
+                    ));
+                }
+                if matches!(
+                    &self.program.expr(operand).kind,
+                    ExprKind::Member {
+                        bit_field: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(self.error(&operand_node, "cannot take the address of a bit-field"));
+                }
                 if !self.is_lvalue(operand) {
                     return Err(self.error(&operand_node, "cannot take the address of an rvalue"));
                 }
@@ -868,6 +1008,9 @@ impl Lowerer<'_> {
             direct_tokens(node).any(|token| token.kind() == CppKind::Token(Tok::SizeofKeyword));
         let alignof = alignof || !is_sizeof;
         let ty = if let Some(type_id) = child(node, K::TypeId) {
+            if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id) {
+                return Ok(size);
+            }
             self.sizeof_type_or_expression(&type_id)?
         } else {
             let operand = node
@@ -875,9 +1018,15 @@ impl Lowerer<'_> {
                 .find(|child| !is_kind(child, K::TypeId))
                 .ok_or_else(|| self.error(node, "sizeof/alignof has no operand"))?;
             if is_kind(&operand, K::TypeId) {
+                if !alignof && let Some(size) = self.vla_size_from_type_id(&operand) {
+                    return Ok(size);
+                }
                 self.sizeof_type_or_expression(&operand)?
             } else if is_kind(&operand, K::ParenExpr) {
                 if let Some(type_id) = child(&operand, K::TypeId) {
+                    if !alignof && let Some(size) = self.vla_size_from_type_id(&type_id) {
+                        return Ok(size);
+                    }
                     self.sizeof_type_or_expression(&type_id)?
                 } else {
                     let inner = single_child(&operand)
@@ -886,11 +1035,38 @@ impl Lowerer<'_> {
                         self.sizeof_type_or_expression(&inner)?
                     } else {
                         let expr = self.expression(&inner)?;
+                        if !alignof && let Some(size) = self.vla_size_expression(expr) {
+                            return Ok(size);
+                        }
+                        if matches!(
+                            &self.program.expr(expr).kind,
+                            ExprKind::Member {
+                                bit_field: Some(_),
+                                ..
+                            }
+                        ) {
+                            return Err(self
+                                .error(&inner, "sizeof/alignof cannot be applied to a bit-field"));
+                        }
                         self.ty_of(expr)
                     }
                 }
             } else {
                 let expr = self.expression(&operand)?;
+                if !alignof && let Some(size) = self.vla_size_expression(expr) {
+                    return Ok(size);
+                }
+                if matches!(
+                    &self.program.expr(expr).kind,
+                    ExprKind::Member {
+                        bit_field: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(
+                        self.error(&operand, "sizeof/alignof cannot be applied to a bit-field")
+                    );
+                }
                 self.ty_of(expr)
             }
         };
@@ -910,7 +1086,25 @@ impl Lowerer<'_> {
         Ok(self.add_expr(ExprKind::Int(value), result_ty, offset(node)))
     }
 
-    fn sizeof_type_or_expression(&mut self, type_id: &CppSyntaxNode) -> Result<TypeId, String> {
+    fn vla_size_expression(&mut self, expression: ExprId) -> Option<ExprId> {
+        let ExprKind::Local(local) = self.program.expr(expression).kind else {
+            return None;
+        };
+        let vla = self.program.locals[local].vla.clone()?;
+        let ty = self.program.locals[vla.size_local].ty;
+        Some(self.add_expr(
+            ExprKind::Local(vla.size_local),
+            ty,
+            self.program.expr(expression).offset,
+        ))
+    }
+
+    fn vla_size_from_type_id(&mut self, type_id: &CppSyntaxNode) -> Option<ExprId> {
+        let expression = self.named_type_expression(type_id)?;
+        self.vla_size_expression(expression)
+    }
+
+    fn named_type_expression(&mut self, type_id: &CppSyntaxNode) -> Option<ExprId> {
         let mut named = None;
         let mut only_qualifiers = true;
         if child(type_id, K::Declarator).is_none()
@@ -936,10 +1130,14 @@ impl Lowerer<'_> {
                 }
             }
         }
-        if only_qualifiers
-            && let Some(name) = named
-            && let Ok(expression) = self.resolve_identifier(&name, type_id)
-        {
+        if only_qualifiers && let Some(name) = named {
+            return self.resolve_identifier(&name, type_id).ok();
+        }
+        None
+    }
+
+    fn sizeof_type_or_expression(&mut self, type_id: &CppSyntaxNode) -> Result<TypeId, String> {
+        if let Some(expression) = self.named_type_expression(type_id) {
             return Ok(self.ty_of(expression));
         }
         self.abstract_type(type_id)
@@ -1223,13 +1421,12 @@ impl Lowerer<'_> {
                 return Err(self.error(node, "__builtin_va_arg expects a va_list and a type"));
             };
 
-        if first.len() != 1 || first[0].kind() != CppKind::Token(Tok::Identifier) {
-            return Err(self.error(
-                node,
-                "complex va_list expressions in __builtin_va_arg are not supported yet",
-            ));
-        }
-        let list_value = self.resolve_identifier(first[0].text(), node)?;
+        let list_value = if first.len() == 1 && first[0].kind() == CppKind::Token(Tok::Identifier) {
+            self.resolve_identifier(first[0].text(), node)?
+        } else {
+            let expression = self.synthetic_initializer_value(&first, node)?;
+            self.expression(&expression)?
+        };
         let list = self.va_list_lvalue_address(list_value, offset(node), "__builtin_va_arg")?;
         let ty = self.va_arg_type(&type_tokens, node)?;
         if !self.program.types.is_complete(ty)
@@ -1246,6 +1443,16 @@ impl Lowerer<'_> {
         tokens: &[cpp_parser::CppSyntaxToken],
         node: &CppSyntaxNode,
     ) -> Result<TypeId, String> {
+        if tokens.iter().any(|token| {
+            matches!(
+                token.kind(),
+                CppKind::Token(
+                    Tok::LeftParen | Tok::RightParen | Tok::LeftBracket | Tok::RightBracket
+                )
+            )
+        }) {
+            return self.synthetic_type_from_tokens(tokens, node);
+        }
         let is_qualifier = |word: &str| {
             matches!(
                 word,
@@ -1291,6 +1498,83 @@ impl Lowerer<'_> {
             ty = self.program.types.pointer_to(ty);
         }
         Ok(ty)
+    }
+
+    pub(super) fn typedef_prelude(&self) -> String {
+        let mut names = Vec::new();
+        for scope in &self.scopes {
+            for name in scope.typedefs.keys() {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        let mut source = String::new();
+        for name in names {
+            source.push_str("typedef int ");
+            source.push_str(&name);
+            source.push_str(";\n");
+        }
+        source
+    }
+
+    pub(super) fn token_source(tokens: &[cpp_parser::CppSyntaxToken]) -> String {
+        tokens
+            .iter()
+            .map(|token| token.text())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub(super) fn synthetic_type_from_tokens(
+        &mut self,
+        tokens: &[cpp_parser::CppSyntaxToken],
+        node: &CppSyntaxNode,
+    ) -> Result<TypeId, String> {
+        if tokens.is_empty() {
+            return Err(self.error(node, "__builtin_va_arg has no type argument"));
+        }
+        let mut source = self.typedef_prelude();
+        source.push_str("int __rcc_va_type = sizeof(");
+        source.push_str(&Self::token_source(tokens));
+        source.push_str(");");
+        let tree = self.frontend.parse_synthetic(&source);
+        if let Some(error) = tree.get_errors().first() {
+            return Err(self.error(
+                node,
+                format!("invalid type in __builtin_va_arg: {}", error.message),
+            ));
+        }
+        let type_node = find_syntax_node(tree.get_red_root(), K::TypeId)
+            .ok_or_else(|| self.error(node, "invalid type declarator in __builtin_va_arg"))?;
+        self.abstract_type(&type_node)
+    }
+
+    pub(super) fn synthetic_initializer_value(
+        &mut self,
+        tokens: &[cpp_parser::CppSyntaxToken],
+        node: &CppSyntaxNode,
+    ) -> Result<CppSyntaxNode, String> {
+        if tokens.is_empty() {
+            return Err(self.error(node, "missing expression in __builtin_va_arg"));
+        }
+        let mut source = self.typedef_prelude();
+        source.push_str("int __rcc_va_expression = ");
+        source.push_str(&Self::token_source(tokens));
+        source.push(';');
+        let tree = self.frontend.parse_synthetic(&source);
+        if let Some(error) = tree.get_errors().first() {
+            return Err(self.error(
+                node,
+                format!("invalid expression in __builtin_va_arg: {}", error.message),
+            ));
+        }
+        let initializer = find_syntax_node(tree.get_red_root(), K::Initializer)
+            .ok_or_else(|| self.error(node, "invalid expression in __builtin_va_arg"))?;
+        initializer
+            .children()
+            .last()
+            .ok_or_else(|| self.error(node, "invalid expression in __builtin_va_arg"))
     }
 
     fn builtin_call(
@@ -1603,6 +1887,9 @@ impl Lowerer<'_> {
         {
             return self.index_member_expression(node);
         }
+        if let Some(expression) = self.vla_index_expression(node)? {
+            return Ok(expression);
+        }
         let mut parts = node.children();
         let base_node = parts
             .next()
@@ -1641,6 +1928,109 @@ impl Lowerer<'_> {
             pointee,
             offset(node),
         ))
+    }
+
+    fn vla_index_expression(&mut self, node: &CppSyntaxNode) -> Result<Option<ExprId>, String> {
+        let mut indices = Vec::new();
+        let mut current = node.clone();
+        loop {
+            if !is_kind(&current, K::IndexExpr)
+                || direct_tokens(&current)
+                    .any(|token| matches!(token.kind(), CppKind::Token(Tok::Dot | Tok::Arrow)))
+            {
+                break;
+            }
+            let mut parts = current.children();
+            let Some(base) = parts.next() else {
+                break;
+            };
+            let Some(index) = parts.next() else {
+                break;
+            };
+            indices.push(index);
+            current = base;
+        }
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        indices.reverse();
+        let base_expression = self.expression(&current)?;
+        let ExprKind::Local(local) = self.program.expr(base_expression).kind else {
+            return Ok(None);
+        };
+        let Some(vla) = self.program.locals[local].vla.clone() else {
+            return Ok(None);
+        };
+        if indices.len() != vla.dimensions.len() {
+            return Err(self.error(
+                node,
+                "variable length array subscripts must cover all dimensions",
+            ));
+        }
+        let size_type = self.program.types.size_type();
+        let at = offset(node);
+        let mut flat = None;
+        for (position, index_node) in indices.iter().enumerate() {
+            let index = self.expression(index_node)?;
+            let index = self.rvalue(index);
+            if !self.program.types.is_integer(self.ty_of(index)) {
+                return Err(self.error(index_node, "subscript index must be an integer"));
+            }
+            let index = self.cast(index, size_type, offset(index_node));
+            flat = Some(match flat {
+                None => index,
+                Some(previous) => {
+                    let length = self.vla_dimension_length(&vla, position, at);
+                    let scaled = self.add_expr(
+                        ExprKind::Binary {
+                            op: crate::ir::BinaryOp::Multiply,
+                            left: previous,
+                            right: length,
+                        },
+                        size_type,
+                        at,
+                    );
+                    self.add_expr(
+                        ExprKind::Binary {
+                            op: crate::ir::BinaryOp::Add,
+                            left: scaled,
+                            right: index,
+                        },
+                        size_type,
+                        at,
+                    )
+                }
+            });
+        }
+        let flat = flat.expect("a subscript has at least one index");
+        let base_pointer = self.rvalue(base_expression);
+        let element_pointer = self.program.types.pointer_to(vla.element);
+        let base_pointer = self.cast(base_pointer, element_pointer, at);
+        Ok(Some(self.add_expr(
+            ExprKind::Index {
+                base: base_pointer,
+                index: flat,
+            },
+            vla.element,
+            at,
+        )))
+    }
+
+    fn vla_dimension_length(
+        &mut self,
+        vla: &crate::ir::VlaInfo,
+        position: usize,
+        at: usize,
+    ) -> ExprId {
+        let size_type = self.program.types.size_type();
+        match &vla.dimensions[position] {
+            crate::ir::VlaDimension::Constant(length) => {
+                self.add_expr(ExprKind::Int(*length as i128), size_type, at)
+            }
+            crate::ir::VlaDimension::Variable { local, .. } => {
+                self.add_expr(ExprKind::Local(*local), size_type, at)
+            }
+        }
     }
 
     fn index_member_expression(&mut self, node: &CppSyntaxNode) -> Result<ExprId, String> {
@@ -1717,6 +2107,7 @@ impl Lowerer<'_> {
             ExprKind::Member {
                 base,
                 offset: field.offset,
+                bit_field: field.bit_field,
             },
             field_ty,
             offset(node),
@@ -1769,4 +2160,16 @@ impl Lowerer<'_> {
                 | ExprKind::Index { .. }
         )
     }
+}
+
+fn find_syntax_node(node: CppSyntaxNode, kind: K) -> Option<CppSyntaxNode> {
+    if is_kind(&node, kind) {
+        return Some(node);
+    }
+    for child in node.children() {
+        if let Some(found) = find_syntax_node(child, kind) {
+            return Some(found);
+        }
+    }
+    None
 }

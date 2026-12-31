@@ -230,6 +230,27 @@ int main(void) { return puts("hello from rcc"); }
 }
 
 #[test]
+fn emits_elf_objects_with_tls_and_atomic_accesses() {
+    let object = compile_linux(
+        r#"
+_Thread_local int tls_value = 3;
+_Atomic int counter;
+
+int update(void) {
+    tls_value += 1;
+    counter++;
+    return tls_value + counter;
+}
+"#,
+    );
+    let file = object::File::parse(&*object).unwrap();
+    assert_eq!(file.format(), BinaryFormat::Elf);
+    assert!(file.symbol_by_name("tls_value").is_some());
+    assert!(file.section_by_name(".tdata").is_some() || file.section_by_name(".tbss").is_some());
+    assert!(file.symbol_by_name("update").is_some());
+}
+
+#[test]
 fn emits_elf_objects_with_dense_and_sparse_switches() {
     let object = compile_linux(
         r#"

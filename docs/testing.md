@@ -22,6 +22,8 @@ argument expansion, and object generation.
 The System V ABI tests and the Cranelift object tests can run on either host
 operating system. The object tests use a test platform for Linux and inspect
 generated ELF objects, including `.eh_frame` and variadic thunks.
+They also exercise thread-local and atomic access generation for the Linux
+target.
 
 ### Windows integration tests
 
@@ -39,6 +41,10 @@ compiles, links, and runs generated programs. Coverage includes:
   expressions;
 - optimized inlining semantics, goto/computed-goto scope cleanup, deferred
   label-table dispatch, and non-negative range/index optimizations at `-O2`;
+- bit-fields, variable-length arrays, `_Generic`, wide and Unicode literals,
+  chained designated initializers, functions returning function pointers,
+  complex `va_arg` declarators, atomic operations, thread-local storage, and
+  `_Alignas` alignment, including their diagnostic paths;
 - type qualifiers, long double declarations, and target-sized integer types;
 - compilation and execution with an empty `PATH` and with `CC`, `CXX`,
   `RCC_LINKER`, and `RCC_DUMPBIN` removed, demonstrating that no external

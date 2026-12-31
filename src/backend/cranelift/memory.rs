@@ -8,10 +8,203 @@ impl Emitter<'_, '_> {
         offset: usize,
         ty: TypeId,
     ) -> Result<Value, String> {
+        if self.program.types.qualifiers(ty).is_atomic {
+            return self.load_atomic(address, offset, ty, self.mem_flags_for(ty));
+        }
         let ir_ty = self.ir_type(ty)?;
         let offset = i32::try_from(offset).map_err(|_| "load offset is too large".to_string())?;
         let mem_flags = self.mem_flags_for(ty);
         Ok(self.builder.ins().load(ir_ty, mem_flags, address, offset))
+    }
+
+    fn atomic_storage_type(&self, ir_ty: ir::Type) -> Result<ir::Type, String> {
+        match ir_ty {
+            types::F32 => Ok(types::I32),
+            types::F64 => Ok(types::I64),
+            types::I8 | types::I16 | types::I32 | types::I64 => Ok(ir_ty),
+            other => Err(format!("atomic operations are not supported for {other:?}")),
+        }
+    }
+
+    pub(super) fn load_atomic(
+        &mut self,
+        address: Value,
+        offset: usize,
+        ty: TypeId,
+        flags: MemFlagsData,
+    ) -> Result<Value, String> {
+        if matches!(self.program.types.kind(ty), TypeKind::LongDouble) {
+            return Err("atomic long double is not supported".into());
+        }
+        let ir_ty = self.ir_type(ty)?;
+        let storage_ty = self.atomic_storage_type(ir_ty)?;
+        let address = if offset == 0 {
+            address
+        } else {
+            let offset = i64::try_from(offset).map_err(|_| "load offset is too large")?;
+            self.builder.ins().iadd_imm_s(address, offset)
+        };
+        let bits = self.builder.ins().atomic_load(storage_ty, flags, address);
+        if storage_ty == ir_ty {
+            Ok(bits)
+        } else {
+            Ok(self.builder.ins().bitcast(ir_ty, self.mem_flags, bits))
+        }
+    }
+
+    pub(super) fn store_atomic(
+        &mut self,
+        address: Value,
+        offset: usize,
+        ty: TypeId,
+        value: Value,
+        flags: MemFlagsData,
+    ) -> Result<(), String> {
+        if matches!(self.program.types.kind(ty), TypeKind::LongDouble) {
+            return Err("atomic long double is not supported".into());
+        }
+        let ir_ty = self.ir_type(ty)?;
+        let storage_ty = self.atomic_storage_type(ir_ty)?;
+        let value = if storage_ty == ir_ty {
+            value
+        } else {
+            self.builder
+                .ins()
+                .bitcast(storage_ty, self.mem_flags, value)
+        };
+        let address = if offset == 0 {
+            address
+        } else {
+            let offset = i64::try_from(offset).map_err(|_| "store offset is too large")?;
+            self.builder.ins().iadd_imm_s(address, offset)
+        };
+        self.builder.ins().atomic_store(flags, value, address);
+        Ok(())
+    }
+
+    pub(super) fn bit_field_address(
+        &mut self,
+        base: ExprId,
+        offset: usize,
+    ) -> Result<Value, String> {
+        let address = self.addr(base)?;
+        if offset == 0 {
+            return Ok(address);
+        }
+        let offset = i64::try_from(offset).map_err(|_| "member offset is too large".to_string())?;
+        Ok(self.builder.ins().iadd_imm_s(address, offset))
+    }
+
+    fn bit_field_mask(width: u32) -> i64 {
+        if width >= 64 {
+            -1
+        } else {
+            ((1u64 << width) - 1) as i64
+        }
+    }
+
+    pub(super) fn load_bit_field(
+        &mut self,
+        address: Value,
+        ty: TypeId,
+        bit_field: BitField,
+    ) -> Result<Value, String> {
+        if bit_field.width == 0 || bit_field.width > 64 {
+            return Err("invalid bit-field width".into());
+        }
+        let ir_ty = self.ir_type(ty)?;
+        let mem_flags = self.mem_flags_for(ty);
+        let raw = self.builder.ins().load(ir_ty, mem_flags, address, 0);
+        let wide = if ir_ty == types::I64 {
+            raw
+        } else {
+            self.builder.ins().uextend(types::I64, raw)
+        };
+        let shifted = if bit_field.offset == 0 {
+            wide
+        } else {
+            let shift = self
+                .builder
+                .ins()
+                .iconst(types::I64, i64::from(bit_field.offset));
+            self.builder.ins().ushr(wide, shift)
+        };
+        let mask = self
+            .builder
+            .ins()
+            .iconst(types::I64, Self::bit_field_mask(bit_field.width));
+        let bits = self.builder.ins().band(shifted, mask);
+        let bits = if !self.program.types.is_unsigned(ty) && bit_field.width < 64 {
+            let shift = self
+                .builder
+                .ins()
+                .iconst(types::I64, i64::from(64 - bit_field.width));
+            let upper = self.builder.ins().ishl(bits, shift);
+            self.builder.ins().sshr(upper, shift)
+        } else {
+            bits
+        };
+        if ir_ty == types::I64 {
+            Ok(bits)
+        } else {
+            Ok(self.builder.ins().ireduce(ir_ty, bits))
+        }
+    }
+
+    pub(super) fn store_bit_field(
+        &mut self,
+        address: Value,
+        ty: TypeId,
+        bit_field: BitField,
+        value: Value,
+        extra_volatile: bool,
+    ) -> Result<(), String> {
+        if bit_field.width == 0 || bit_field.width > 64 {
+            return Err("invalid bit-field width".into());
+        }
+        let ir_ty = self.ir_type(ty)?;
+        let actual = self.builder.func.dfg.value_type(value);
+        if actual != ir_ty {
+            return Err(format!("bit-field value is {actual:?}, expected {ir_ty:?}"));
+        }
+        let mem_flags = self
+            .mem_flags_for(ty)
+            .with_volatile(extra_volatile || self.program.types.qualifiers(ty).is_volatile);
+        let raw = self.builder.ins().load(ir_ty, mem_flags, address, 0);
+        let wide = if ir_ty == types::I64 {
+            raw
+        } else {
+            self.builder.ins().uextend(types::I64, raw)
+        };
+        let wide_value = if ir_ty == types::I64 {
+            value
+        } else {
+            self.builder.ins().uextend(types::I64, value)
+        };
+        let mask = Self::bit_field_mask(bit_field.width);
+        let mask = self.builder.ins().iconst(types::I64, mask);
+        let field_bits = self.builder.ins().band(wide_value, mask);
+        let shift = self
+            .builder
+            .ins()
+            .iconst(types::I64, i64::from(bit_field.offset));
+        let shifted_bits = if bit_field.offset == 0 {
+            field_bits
+        } else {
+            self.builder.ins().ishl(field_bits, shift)
+        };
+        let shifted_mask =
+            ((Self::bit_field_mask(bit_field.width) as u64) << bit_field.offset) as i64;
+        let clear_mask = self.builder.ins().iconst(types::I64, !shifted_mask);
+        let cleared = self.builder.ins().band(wide, clear_mask);
+        let updated = self.builder.ins().bor(cleared, shifted_bits);
+        let stored = if ir_ty == types::I64 {
+            updated
+        } else {
+            self.builder.ins().ireduce(ir_ty, updated)
+        };
+        self.builder.ins().store(mem_flags, stored, address, 0);
+        Ok(())
     }
 
     pub(super) fn zero_value(&mut self, ty: ir::Type) -> Value {
@@ -123,6 +316,9 @@ impl Emitter<'_, '_> {
         value: Value,
         mem_flags: MemFlagsData,
     ) -> Result<(), String> {
+        if self.program.types.qualifiers(ty).is_atomic {
+            return self.store_atomic(address, offset, ty, value, mem_flags);
+        }
         let ir_ty = self.ir_type(ty)?;
         let actual = self.builder.func.dfg.value_type(value);
         if actual != ir_ty {
@@ -178,6 +374,32 @@ impl Emitter<'_, '_> {
                         .ok_or_else(|| "initializer copy has incomplete type".to_string())?;
                     let copy_volatile = volatile || self.program.types.qualifiers(*ty).is_volatile;
                     self.copy_bytes_with_flags(base, *offset, source, 0, size, copy_volatile)?;
+                }
+                InitOp::BitField {
+                    offset,
+                    ty,
+                    bit_offset,
+                    bit_width,
+                    value,
+                } => {
+                    let value = self.eval_scalar(*value)?;
+                    let address = if *offset == 0 {
+                        base
+                    } else {
+                        let offset = i64::try_from(*offset)
+                            .map_err(|_| "bit-field offset is too large".to_string())?;
+                        self.builder.ins().iadd_imm_s(base, offset)
+                    };
+                    self.store_bit_field(
+                        address,
+                        *ty,
+                        BitField {
+                            offset: *bit_offset,
+                            width: *bit_width,
+                        },
+                        value,
+                        volatile,
+                    )?;
                 }
                 InitOp::Bytes { offset, bytes } => {
                     self.write_bytes_with_flags(base, *offset, bytes, volatile)?;

@@ -21,6 +21,7 @@ pub struct Qualifiers {
     pub is_const: bool,
     pub is_volatile: bool,
     pub is_restrict: bool,
+    pub is_atomic: bool,
 }
 
 impl Qualifiers {
@@ -28,25 +29,35 @@ impl Qualifiers {
         is_const: false,
         is_volatile: false,
         is_restrict: false,
+        is_atomic: false,
     };
     pub const CONST: Self = Self {
         is_const: true,
         is_volatile: false,
         is_restrict: false,
+        is_atomic: false,
     };
     pub const VOLATILE: Self = Self {
         is_const: false,
         is_volatile: true,
         is_restrict: false,
+        is_atomic: false,
     };
     pub const RESTRICT: Self = Self {
         is_const: false,
         is_volatile: false,
         is_restrict: true,
+        is_atomic: false,
+    };
+    pub const ATOMIC: Self = Self {
+        is_const: false,
+        is_volatile: false,
+        is_restrict: false,
+        is_atomic: true,
     };
 
     pub const fn is_empty(self) -> bool {
-        !self.is_const && !self.is_volatile && !self.is_restrict
+        !self.is_const && !self.is_volatile && !self.is_restrict && !self.is_atomic
     }
 
     pub const fn union(self, other: Self) -> Self {
@@ -54,6 +65,7 @@ impl Qualifiers {
             is_const: self.is_const || other.is_const,
             is_volatile: self.is_volatile || other.is_volatile,
             is_restrict: self.is_restrict || other.is_restrict,
+            is_atomic: self.is_atomic || other.is_atomic,
         }
     }
 }
@@ -95,7 +107,15 @@ pub struct Field {
     pub name: Option<String>,
     pub ty: TypeId,
     pub offset: usize,
-    pub bit_width: Option<u32>,
+    pub align: Option<usize>,
+    pub bit_field: Option<BitField>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BitField {
+    /// Bit offset within the storage unit at `Field::offset`.
+    pub offset: u32,
+    pub width: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -200,13 +220,31 @@ impl TypeTable {
             let mut size = 0usize;
             let mut align = self.records[id].align;
             for (index, field) in fields.iter().enumerate() {
-                let field_align = self.align_of(field.ty);
+                let declared_align = field.align.unwrap_or(0);
+                if declared_align != 0 && !declared_align.is_power_of_two() {
+                    return Err("field alignment must be a power of two".into());
+                }
+                let field_align = self.align_of(field.ty).max(declared_align);
                 let field_size = self.size_of(field.ty).ok_or_else(|| {
                     format!(
                         "field {} has an incomplete or non-object type",
                         field.name.as_deref().unwrap_or("<anonymous>")
                     )
                 })?;
+                if let Some(bit_field) = field.bit_field {
+                    let width = self.integer_width(field.ty).ok_or_else(|| {
+                        format!(
+                            "bit-field {} has a non-integer type",
+                            field.name.as_deref().unwrap_or("<anonymous>")
+                        )
+                    })?;
+                    if bit_field.width > width {
+                        return Err(format!(
+                            "bit-field {} is wider than its type",
+                            field.name.as_deref().unwrap_or("<anonymous>")
+                        ));
+                    }
+                }
                 align = align.max(field_align);
                 size = size.max(field_size);
                 self.records[id].fields[index].offset = 0;
@@ -216,31 +254,112 @@ impl TypeTable {
             record.align = align;
             record.complete = true;
         } else {
-            let mut offset = 0usize;
+            // Layout is tracked in bits so that consecutive bit-fields can share
+            // one storage unit. Other fields always start after the whole active
+            // unit, matching the usual x64 C layout.
+            let mut bit_offset = 0usize;
             let mut align = self.records[id].align;
+            let mut active_bit_field: Option<(usize, usize)> = None;
             for (index, field) in fields.iter().enumerate() {
-                let field_align = self.align_of(field.ty);
-                let field_size = match self.kind(field.ty) {
-                    TypeKind::Array(element, None) => {
-                        let _ = self.size_of(*element);
-                        0
-                    }
-                    _ => self.size_of(field.ty).ok_or_else(|| {
+                if let Some(bit_field) = field.bit_field {
+                    let type_width = self.integer_width(field.ty).ok_or_else(|| {
                         format!(
-                            "field {} has an incomplete or non-object type",
+                            "bit-field {} has a non-integer type",
                             field.name.as_deref().unwrap_or("<anonymous>")
                         )
-                    })?,
-                };
-                align = align.max(field_align);
-                offset = round_up(offset, field_align);
-                self.records[id].fields[index].offset = offset;
-                offset = offset
-                    .checked_add(field_size)
+                    })?;
+                    if bit_field.width > type_width {
+                        return Err(format!(
+                            "bit-field {} is wider than its type",
+                            field.name.as_deref().unwrap_or("<anonymous>")
+                        ));
+                    }
+                    let declared_align = field.align.unwrap_or(0);
+                    if declared_align != 0 && !declared_align.is_power_of_two() {
+                        return Err("field alignment must be a power of two".into());
+                    }
+                    let field_align = self.align_of(field.ty).max(declared_align);
+                    let field_align_bits = field_align.saturating_mul(8);
+                    align = align.max(field_align);
+                    if bit_field.width == 0 {
+                        if field.name.is_some() {
+                            return Err("named bit-field cannot have zero width".into());
+                        }
+                        bit_offset = round_up(bit_offset, field_align_bits.max(1));
+                        self.records[id].fields[index].offset = bit_offset / 8;
+                        self.records[id].fields[index].bit_field = Some(BitField {
+                            offset: 0,
+                            width: 0,
+                        });
+                        active_bit_field = None;
+                        continue;
+                    }
+                    let unit_width = self
+                        .size_of(field.ty)
+                        .and_then(|size| size.checked_mul(8))
+                        .ok_or("bit-field type is too large")?;
+                    let needs_new_unit = match active_bit_field {
+                        Some((active_width, unit_start)) => {
+                            active_width != unit_width
+                                || bit_offset.saturating_sub(unit_start) + bit_field.width as usize
+                                    > unit_width
+                        }
+                        None => true,
+                    };
+                    if needs_new_unit {
+                        bit_offset = round_up(bit_offset, field_align_bits.max(1));
+                        active_bit_field = Some((unit_width, bit_offset));
+                    }
+                    let unit_start = active_bit_field
+                        .expect("a bit-field storage unit was selected")
+                        .1;
+                    self.records[id].fields[index].offset = unit_start / 8;
+                    self.records[id].fields[index].bit_field = Some(BitField {
+                        offset: (bit_offset - unit_start) as u32,
+                        width: bit_field.width,
+                    });
+                    bit_offset = bit_offset
+                        .checked_add(bit_field.width as usize)
+                        .ok_or("record is too large")?;
+                } else {
+                    if let Some((unit_width, unit_start)) = active_bit_field.take() {
+                        bit_offset = unit_start
+                            .checked_add(unit_width)
+                            .ok_or("record is too large")?;
+                    }
+                    let declared_align = field.align.unwrap_or(0);
+                    if declared_align != 0 && !declared_align.is_power_of_two() {
+                        return Err("field alignment must be a power of two".into());
+                    }
+                    let field_align = self.align_of(field.ty).max(declared_align);
+                    let field_align_bits = field_align.saturating_mul(8);
+                    let field_size = match self.kind(field.ty) {
+                        TypeKind::Array(element, None) => {
+                            let _ = self.size_of(*element);
+                            0
+                        }
+                        _ => self.size_of(field.ty).ok_or_else(|| {
+                            format!(
+                                "field {} has an incomplete or non-object type",
+                                field.name.as_deref().unwrap_or("<anonymous>")
+                            )
+                        })?,
+                    };
+                    align = align.max(field_align);
+                    bit_offset = round_up(bit_offset, field_align_bits.max(8));
+                    self.records[id].fields[index].offset = bit_offset / 8;
+                    bit_offset = bit_offset
+                        .checked_add(field_size.saturating_mul(8))
+                        .ok_or("record is too large")?;
+                }
+            }
+            if let Some((unit_width, unit_start)) = active_bit_field {
+                bit_offset = unit_start
+                    .checked_add(unit_width)
                     .ok_or("record is too large")?;
             }
             let record = &mut self.records[id];
-            record.size = round_up(offset, align);
+            record.size = round_up(bit_offset.div_ceil(8), align);
             record.align = align;
             record.complete = true;
         }
@@ -616,6 +735,9 @@ impl TypeTable {
         if qualifiers.is_restrict {
             words.push("restrict");
         }
+        if qualifiers.is_atomic {
+            words.push("_Atomic");
+        }
         format!("{name} ({})", words.join(" "))
     }
 
@@ -739,7 +861,8 @@ mod tests {
                     name: Some(format!("field{index}")),
                     ty,
                     offset: 0,
-                    bit_width: None,
+                    align: None,
+                    bit_field: None,
                 })
                 .collect();
             table.finish_record(record).unwrap();

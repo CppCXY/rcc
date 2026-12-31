@@ -9,6 +9,7 @@ mod expr;
 mod init;
 mod stmt;
 mod support;
+mod vla;
 
 use std::collections::HashMap;
 
@@ -44,6 +45,9 @@ pub fn lower(frontend: &Frontend, platform: &dyn Platform) -> Result<ir::Program
         label_counter: 0,
         label_value_counter: 0,
         user_functions: Vec::new(),
+        pending_atomic: false,
+        pending_thread_local: false,
+        pending_align: None,
     };
     lowerer.run()?;
     Ok(lowerer.program)
@@ -68,6 +72,8 @@ pub(super) struct StorageSpec {
     pub(super) is_typedef: bool,
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
+    pub(super) is_thread_local: bool,
+    pub(super) align: Option<usize>,
     pub(super) qualifiers: Qualifiers,
 }
 
@@ -116,6 +122,9 @@ pub(super) struct Lowerer<'a> {
     pub(super) label_counter: usize,
     pub(super) label_value_counter: u64,
     pub(super) user_functions: Vec<(String, usize)>,
+    pub(super) pending_atomic: bool,
+    pub(super) pending_thread_local: bool,
+    pub(super) pending_align: Option<usize>,
 }
 
 impl Lowerer<'_> {
@@ -177,6 +186,44 @@ impl Lowerer<'_> {
 
     pub(super) fn int_ty(&self) -> TypeId {
         self.program.types.int()
+    }
+
+    /// The parser represents `_Atomic`, `_Thread_local`, and sometimes
+    /// `_Alignas(...)` at the start of a declaration as a macro call followed
+    /// by the actual declaration. Fold those markers into the next specifier
+    /// sequence.
+    pub(super) fn macro_specifier(&mut self, node: &CppSyntaxNode) -> Result<bool, String> {
+        if !is_kind(node, K::MacroCall) {
+            return Ok(false);
+        }
+        if let Some(align) = self.parse_alignas_node(node)? {
+            if align > 0 {
+                self.pending_align = Some(self.pending_align.unwrap_or(0).max(align));
+            }
+            return Ok(true);
+        }
+        let tokens: Vec<_> = all_tokens(node).filter(|token| !is_trivia(token)).collect();
+        if tokens.len() != 1 {
+            return Ok(false);
+        }
+        match tokens[0].text() {
+            "_Atomic" => self.pending_atomic = true,
+            "_Thread_local" => self.pending_thread_local = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn pending_specifier_error(&self, node: &CppSyntaxNode) -> Option<String> {
+        if self.pending_atomic {
+            Some(self.error(node, "_Atomic is not followed by a declaration"))
+        } else if self.pending_thread_local {
+            Some(self.error(node, "_Thread_local is not followed by a declaration"))
+        } else if self.pending_align.is_some() {
+            Some(self.error(node, "_Alignas is not followed by a declaration"))
+        } else {
+            None
+        }
     }
 }
 

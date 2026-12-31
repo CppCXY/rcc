@@ -13,7 +13,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::frontend::Frontend;
-use crate::ir::types::{Qualifiers, TypeId, TypeKind};
+use crate::ir::types::{BitField, Qualifiers, TypeId, TypeKind};
 use crate::ir::{
     self as hir, BinaryOp, Expr, ExprId, FunctionId, GlobalId, InitOp, Initializer, LocalId,
     LocalStorage, RelocTarget, StmtId, StmtKind, UnaryOp,
@@ -76,6 +76,16 @@ fn object(
     flags
         .set("opt_level", &options.opt_level)
         .map_err(|error| format!("invalid optimization level: {error}"))?;
+    let tls_model = if options.target.contains("windows") {
+        "coff"
+    } else if options.target.contains("linux") {
+        "elf_gd"
+    } else {
+        "none"
+    };
+    flags
+        .set("tls_model", tls_model)
+        .map_err(|error| format!("invalid TLS model: {error}"))?;
     // Computed-goto dispatch loops are huge irreducible loops with many local
     // stack slots. Hoisting their address computations to the loop preheader
     // keeps dozens of stack addresses live across the interpreter iteration,
@@ -171,7 +181,7 @@ fn object(
             Linkage::Import
         };
         let id = module
-            .declare_data(&global.name, linkage, true, false)
+            .declare_data(&global.name, linkage, true, global.is_thread_local)
             .map_err(|error| {
                 frontend.error(
                     global.offset,
@@ -191,7 +201,11 @@ fn object(
                 format!("global {} has an incomplete type", global.name),
             )
         })?;
-        let align = program.types.align_of(global.ty).max(1);
+        let align = program
+            .types
+            .align_of(global.ty)
+            .max(global.align.unwrap_or(0))
+            .max(1);
         let mut description = DataDescription::new();
         if let Some(initializer) = &global.init {
             let mut bytes = initializer.bytes.clone();
@@ -231,6 +245,11 @@ fn object(
                 }
             }
             description.define(bytes.into_boxed_slice());
+        } else if global.is_thread_local {
+            // The object writer below does not implement the uninitialized TLS
+            // section. An explicit zero byte image keeps the object in the
+            // initialized TLS section and is still zero-initialized on load.
+            description.define(vec![0u8; size].into_boxed_slice());
         } else {
             description.define_zeroinit(size);
         }
@@ -291,7 +310,9 @@ fn define_string_data(module: &mut ObjectModule, bytes: &[u8]) -> Result<DataId,
     bytes.push(0);
     let mut description = DataDescription::new();
     description.define(bytes.into_boxed_slice());
-    description.set_align(1);
+    // String literals are also used for wide and Unicode character arrays;
+    // keep every literal at a sufficient alignment for those element types.
+    description.set_align(16);
     module
         .define_data(id, &description)
         .map_err(|error| format!("cannot emit string data: {error}"))?;

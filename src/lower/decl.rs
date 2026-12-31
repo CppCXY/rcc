@@ -9,7 +9,7 @@ use super::{
     is_trivia, offset,
 };
 use crate::ir::types::{Field, FunctionType, Qualifiers, RecordId, TypeId, TypeKind};
-use crate::ir::{Function, FunctionId, Global, Local};
+use crate::ir::{ExprId, Function, FunctionId, Global, Local};
 
 pub(super) enum DItem {
     Star,
@@ -21,6 +21,27 @@ pub(super) enum DItem {
     Params(CppSyntaxNode),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaratorMode {
+    Normal,
+    /// Local automatic declarations may have runtime array bounds.
+    LocalVla,
+    /// Array parameter bounds decay to a pointer and are not evaluated.
+    Parameter,
+}
+
+pub(super) enum ArrayBound {
+    Constant(usize),
+    Variable(ExprId),
+}
+
+type DeclaratorTypeData = (
+    Option<String>,
+    TypeId,
+    Vec<ArrayBound>,
+    Vec<(TypeId, CppSyntaxNode)>,
+);
+
 struct ParsedParameters {
     types: Vec<TypeId>,
     names: Vec<Option<String>>,
@@ -30,10 +51,16 @@ struct ParsedParameters {
 impl Lowerer<'_> {
     pub(super) fn run(&mut self) -> Result<(), String> {
         for node in self.frontend.tree.get_red_root().children() {
+            if self.macro_specifier(&node)? {
+                continue;
+            }
             if self.frontend.is_system_at(offset(&node)) {
                 self.system_declaration(&node);
             } else {
                 self.user_top_level(&node)?;
+            }
+            if let Some(error) = self.pending_specifier_error(&node) {
+                return Err(error);
             }
         }
         let unresolved: Vec<_> = self
@@ -123,11 +150,6 @@ impl Lowerer<'_> {
             CppKind::Syntax(K::TypedefDecl) => self.typedef_declaration(node),
             CppKind::Syntax(K::Declaration | K::FunctionDef) => self.user_declaration(node),
             CppKind::Syntax(K::EmptyStat | K::AttributeList) => Ok(()),
-            CppKind::Syntax(K::MacroCall)
-                if all_tokens(node).any(|token| token.text() == "_Atomic") =>
-            {
-                Err(self.error(node, "_Atomic is not supported yet"))
-            }
             _ => Err(self.error(node, format!("unsupported top-level {:?}", node.kind()))),
         }
     }
@@ -135,7 +157,13 @@ impl Lowerer<'_> {
     pub(super) fn typedef_declaration(&mut self, node: &CppSyntaxNode) -> Result<(), String> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "missing typedef type"))?;
-        let (base, _) = self.parse_specifiers(&specs)?;
+        let (base, storage) = self.parse_specifiers(&specs)?;
+        if storage.align.is_some() || storage.is_thread_local {
+            return Err(self.error(
+                node,
+                "alignment or thread-local specifier cannot be applied to a typedef",
+            ));
+        }
         let mut declarators: Vec<CppSyntaxNode> = node
             .children()
             .filter(|child| is_kind(child, K::Declarator))
@@ -181,6 +209,12 @@ impl Lowerer<'_> {
         let initializers: Vec<_> = children(node, K::InitDeclarator).collect();
 
         if storage.is_typedef {
+            if storage.is_thread_local {
+                return Err(self.error(node, "_Thread_local cannot be applied to a typedef"));
+            }
+            if storage.align.is_some() {
+                return Err(self.error(node, "alignment specifier cannot be applied to a typedef"));
+            }
             if body.is_some() {
                 return Err(self.error(node, "function definition cannot be a typedef"));
             }
@@ -195,6 +229,12 @@ impl Lowerer<'_> {
         }
 
         if let Some(body) = body {
+            if storage.is_thread_local {
+                return Err(self.error(node, "_Thread_local cannot be applied to a function"));
+            }
+            if storage.align.is_some() {
+                return Err(self.error(node, "alignment specifier cannot be applied to a function"));
+            }
             if initializers.len() != 1 {
                 return Err(self.error(node, "a function definition needs one declarator"));
             }
@@ -204,17 +244,15 @@ impl Lowerer<'_> {
             }
             let declarator = child(init, K::Declarator)
                 .ok_or_else(|| self.error(init, "missing function declarator"))?;
-            let (name, ty) = self.declarator_type(&declarator, base)?;
+            let (name, ty, function_parameters) =
+                self.declarator_type_definition(&declarator, base)?;
             let name = name.ok_or_else(|| self.error(&declarator, "function needs a name"))?;
             let ty = self.user_function_type(&name, ty);
             if !self.program.types.is_function(ty) {
                 return Err(self.error(&declarator, "only a function can have a body"));
             }
-            let parameter_list = child(&declarator, K::ParameterList).ok_or_else(|| {
-                self.error(
-                    &declarator,
-                    "function definitions returning function pointers are not supported",
-                )
+            let parameter_list = function_parameters.ok_or_else(|| {
+                self.error(&declarator, "function definition has no parameter list")
             })?;
             let ParsedParameters {
                 types: parameter_types,
@@ -253,12 +291,31 @@ impl Lowerer<'_> {
             let name = name.ok_or_else(|| self.error(&declarator, "declaration needs a name"))?;
             let initializer = child(&init, K::Initializer);
             if self.program.types.is_function(ty) {
+                if storage.is_thread_local {
+                    return Err(
+                        self.error(&declarator, "_Thread_local cannot be applied to a function")
+                    );
+                }
+                if storage.align.is_some() {
+                    return Err(self.error(
+                        &declarator,
+                        "alignment specifier cannot be applied to a function",
+                    ));
+                }
                 if initializer.is_some() {
                     return Err(self.error(&init, "functions cannot have initializers"));
                 }
                 self.add_function_declaration(&name, ty, storage.is_static, offset(node), false)?;
                 self.user_functions.push((name, offset(node)));
                 continue;
+            }
+            if let Some(align) = storage.align
+                && align < self.program.types.align_of(ty)
+            {
+                return Err(self.error(
+                    &declarator,
+                    "alignment specifier is weaker than the type's natural alignment",
+                ));
             }
             self.declare_global(&name, ty, storage, initializer.as_ref(), offset(node))?;
         }
@@ -339,6 +396,8 @@ impl Lowerer<'_> {
                 ty: *parameter,
                 storage: LocalStorage::Stack,
                 offset: offset(node),
+                align: None,
+                vla: None,
             });
             self.scopes
                 .last_mut()
@@ -367,7 +426,16 @@ impl Lowerer<'_> {
             if is_kind(&statement, K::EmptyStat) {
                 continue;
             }
+            if self.macro_specifier(&statement)? {
+                continue;
+            }
             statements.push(self.statement(&statement)?);
+            if let Some(error) = self.pending_specifier_error(&statement) {
+                return Err(error);
+            }
+        }
+        if let Some(error) = self.pending_specifier_error(body) {
+            return Err(error);
         }
         let state = self.current.take().expect("function state");
         for (label, at) in &state.gotos {
@@ -507,6 +575,12 @@ impl Lowerer<'_> {
                         .frontend
                         .error(at, format!("conflicting linkage for {name}")));
                 }
+                if global.is_thread_local != storage.is_thread_local {
+                    return Err(self.frontend.error(
+                        at,
+                        format!("conflicting thread-local declaration of {name}"),
+                    ));
+                }
                 if defined && global.defined && init.is_some() && global.init.is_some() {
                     return Err(self
                         .frontend
@@ -529,6 +603,8 @@ impl Lowerer<'_> {
                     name: name.to_string(),
                     ty,
                     is_static: storage.is_static,
+                    is_thread_local: storage.is_thread_local,
+                    align: storage.align,
                     defined,
                     init,
                     offset: at,
@@ -544,6 +620,8 @@ impl Lowerer<'_> {
         name: &str,
         raw_ty: TypeId,
         initializer: Option<&CppSyntaxNode>,
+        is_thread_local: bool,
+        align: Option<usize>,
         at: usize,
     ) -> Result<GlobalId, String> {
         let mut ty = raw_ty;
@@ -565,6 +643,8 @@ impl Lowerer<'_> {
             name: symbol,
             ty,
             is_static: true,
+            is_thread_local,
+            align,
             defined: true,
             init,
             offset: at,
@@ -580,6 +660,17 @@ impl Lowerer<'_> {
         let mut explicit = None;
         let mut tag_kind: Option<String> = None;
         let mut storage = StorageSpec::default();
+        if self.pending_atomic {
+            storage.qualifiers = storage.qualifiers.union(Qualifiers::ATOMIC);
+            self.pending_atomic = false;
+        }
+        if self.pending_thread_local {
+            storage.is_thread_local = true;
+            self.pending_thread_local = false;
+        }
+        if let Some(align) = self.pending_align.take() {
+            storage.align = Some(storage.align.unwrap_or(0).max(align));
+        }
 
         for element in specs.children_with_tokens() {
             if let Some(token) = element.as_token().cloned() {
@@ -593,7 +684,25 @@ impl Lowerer<'_> {
             let node = element.as_node().expect("element is node or token").clone();
             match node.kind() {
                 CppKind::Syntax(K::BuiltinType) => {
-                    for token in all_tokens(&node) {
+                    let tokens: Vec<_> = all_tokens(&node)
+                        .filter(|token| !is_trivia(token))
+                        .collect();
+                    if tokens
+                        .first()
+                        .is_some_and(|token| token.text() == "_Atomic")
+                        && tokens
+                            .get(1)
+                            .is_some_and(|token| token.kind() == CppKind::Token(Tok::LeftParen))
+                    {
+                        let inner = child(&node, K::TypeId).ok_or_else(|| {
+                            self.error(&node, "_Atomic(...) requires a type name")
+                        })?;
+                        let inner_ty = self.abstract_type(&inner)?;
+                        explicit = Some(self.program.types.qualified(inner_ty, Qualifiers::ATOMIC));
+                        tag_kind = None;
+                        continue;
+                    }
+                    for token in tokens {
                         if is_trivia(&token) {
                             continue;
                         }
@@ -604,13 +713,21 @@ impl Lowerer<'_> {
                 CppKind::Syntax(K::NamedType) => {
                     let name = node_identifier(&node)
                         .ok_or_else(|| self.error(&node, "invalid type name"))?;
+                    if name == "_Thread_local" {
+                        storage.is_thread_local = true;
+                        continue;
+                    }
+                    if name == "_Atomic" {
+                        storage.qualifiers = storage.qualifiers.union(Qualifiers::ATOMIC);
+                        continue;
+                    }
                     // In GNU parser mode cpp_parser classifies MSVC-style
                     // integer keywords as named types. Treat them as specifiers
                     // so `typedef unsigned __int64 size_t;` from the Windows
                     // headers lowers to the intended builtin type.
                     if matches!(
                         name.as_str(),
-                        "__int8" | "__int16" | "__int32" | "__int64" | "__int128"
+                        "_Bool" | "__int8" | "__int16" | "__int32" | "__int64" | "__int128"
                     ) {
                         builtins.push(name);
                         continue;
@@ -666,7 +783,35 @@ impl Lowerer<'_> {
                 CppKind::Syntax(K::StaticSpec) => storage.is_static = true,
                 CppKind::Syntax(K::ExternSpec) => storage.is_extern = true,
                 CppKind::Syntax(K::ThreadLocalSpec) => {
-                    return Err(self.error(&node, "thread-local storage is not supported"));
+                    storage.is_thread_local = true;
+                }
+                CppKind::Syntax(K::MacroCall) => {
+                    if let Some(align) = self.parse_alignas_node(&node)?
+                        && align > 0
+                    {
+                        storage.align = Some(storage.align.unwrap_or(0).max(align));
+                    } else {
+                        let tokens: Vec<_> = all_tokens(&node)
+                            .filter(|token| !is_trivia(token))
+                            .collect();
+                        if tokens.len() == 1 {
+                            match tokens[0].text() {
+                                "_Atomic" => {
+                                    storage.qualifiers =
+                                        storage.qualifiers.union(Qualifiers::ATOMIC);
+                                }
+                                "_Thread_local" => storage.is_thread_local = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                CppKind::Syntax(K::AlignasSpec) => {
+                    if let Some(align) = self.parse_alignas_node(&node)?
+                        && align > 0
+                    {
+                        storage.align = Some(storage.align.unwrap_or(0).max(align));
+                    }
                 }
                 CppKind::Syntax(K::ConstQual) => {
                     storage.qualifiers = storage.qualifiers.union(Qualifiers::CONST);
@@ -695,6 +840,35 @@ impl Lowerer<'_> {
         if !storage.qualifiers.is_empty() {
             ty = self.program.types.qualified(ty, storage.qualifiers);
         }
+        if self.program.types.qualifiers(ty).is_atomic
+            && !(self.program.types.is_integer(ty)
+                || self.program.types.is_pointer(ty)
+                || self.program.types.is_float(ty))
+        {
+            return Err(self.error(specs, "_Atomic is only supported for scalar types"));
+        }
+        if storage.is_thread_local && self.program.types.is_function(ty) {
+            return Err(self.error(specs, "_Thread_local cannot be applied to a function"));
+        }
+        if let Some(align) = storage.align
+            && align > 0
+        {
+            if !align.is_power_of_two() {
+                return Err(self.error(specs, "alignment must be a power of two"));
+            }
+            if align > 16 {
+                return Err(self.error(specs, "alignment greater than 16 is not supported"));
+            }
+            if align < self.program.types.align_of(ty) {
+                return Err(self.error(
+                    specs,
+                    "alignment specifier is weaker than the type's natural alignment",
+                ));
+            }
+        }
+        if storage.align == Some(0) {
+            storage.align = None;
+        }
         Ok((ty, storage))
     }
 
@@ -720,7 +894,9 @@ impl Lowerer<'_> {
             "restrict" | "__restrict" | "__restrict__" => {
                 storage.qualifiers = storage.qualifiers.union(Qualifiers::RESTRICT);
             }
-            "_Atomic" => return Err("_Atomic is not supported yet".into()),
+            "_Atomic" => {
+                storage.qualifiers = storage.qualifiers.union(Qualifiers::ATOMIC);
+            }
             "inline" | "__inline" | "__forceinline" | "_Noreturn" | "_Alignas" | "register"
             | "auto" | "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall"
             | "__clrcall" | "__extension__" | "__unaligned" | "__ptr32" | "__ptr64" | "__w64"
@@ -835,6 +1011,9 @@ impl Lowerer<'_> {
     fn record_fields(&mut self, body: &CppSyntaxNode) -> Result<Vec<Field>, String> {
         let mut fields = Vec::new();
         for declaration in body.children() {
+            if self.macro_specifier(&declaration)? {
+                continue;
+            }
             if !is_kind(&declaration, K::Declaration) {
                 continue;
             }
@@ -851,32 +1030,150 @@ impl Lowerer<'_> {
                         name: None,
                         ty: base,
                         offset: 0,
-                        bit_width: None,
+                        align: storage.align,
+                        bit_field: None,
                     });
                     continue;
                 }
                 return Err(self.error(&declaration, "field declaration has no declarator"));
             }
             for init in initializers {
-                if direct_tokens(&init).any(|token| token.kind() == CppKind::Token(Tok::Colon)) {
-                    return Err(self.error(&init, "bit-fields are not supported"));
+                let initializer = child(&init, K::Initializer);
+                let is_bit_field = initializer.as_ref().is_some_and(|initializer| {
+                    direct_tokens(initializer)
+                        .any(|token| token.kind() == CppKind::Token(Tok::Colon))
+                });
+                let (name, ty) = if let Some(declarator) = child(&init, K::Declarator) {
+                    let (name, ty) = self.declarator_type(&declarator, base)?;
+                    (name, ty)
+                } else if is_bit_field {
+                    (None, base)
+                } else {
+                    return Err(self.error(&init, "invalid field declarator"));
+                };
+                if !is_bit_field {
+                    let name = name.ok_or_else(|| self.error(&init, "field needs a name"))?;
+                    if self.program.types.is_void(ty) || self.program.types.is_function(ty) {
+                        return Err(self.error(&init, "field has an invalid type"));
+                    }
+                    if let Some(align) = storage.align
+                        && align < self.program.types.align_of(ty)
+                    {
+                        return Err(self.error(
+                            &init,
+                            "alignment specifier is weaker than the field's natural alignment",
+                        ));
+                    }
+                    fields.push(Field {
+                        name: Some(name),
+                        ty,
+                        offset: 0,
+                        align: storage.align,
+                        bit_field: None,
+                    });
+                    continue;
                 }
-                let declarator = child(&init, K::Declarator)
-                    .ok_or_else(|| self.error(&init, "invalid field declarator"))?;
-                let (name, ty) = self.declarator_type(&declarator, base)?;
-                let name = name.ok_or_else(|| self.error(&declarator, "field needs a name"))?;
+                if !self.program.types.is_integer(ty) {
+                    return Err(self.error(&init, "bit-field has a non-integer type"));
+                }
+                if self.program.types.qualifiers(ty).is_atomic {
+                    return Err(self.error(&init, "atomic bit-fields are not supported"));
+                }
+                if storage.align.is_some() {
+                    return Err(
+                        self.error(&init, "alignment specifier cannot be used on a bit-field")
+                    );
+                }
                 if self.program.types.is_void(ty) || self.program.types.is_function(ty) {
-                    return Err(self.error(&declarator, "field has an invalid type"));
+                    return Err(self.error(&init, "field has an invalid type"));
+                }
+                let width_node = initializer
+                    .as_ref()
+                    .and_then(|initializer| initializer.children().next())
+                    .ok_or_else(|| self.error(&init, "bit-field has no width"))?;
+                let width_expression = self.expression(&width_node)?;
+                let width_value = self.const_int(width_expression)?;
+                if width_value < 0 {
+                    return Err(self.error(&init, "bit-field width must be non-negative"));
+                }
+                let width = u32::try_from(width_value)
+                    .map_err(|_| self.error(&init, "bit-field width is too large"))?;
+                let type_width = self
+                    .program
+                    .types
+                    .integer_width(ty)
+                    .ok_or_else(|| self.error(&init, "bit-field has a non-integer type"))?;
+                if width > type_width {
+                    return Err(self.error(&init, "bit-field width exceeds its type"));
+                }
+                if width == 0 && name.is_some() {
+                    return Err(self.error(&init, "named bit-field cannot have zero width"));
                 }
                 fields.push(Field {
-                    name: Some(name),
+                    name,
                     ty,
                     offset: 0,
-                    bit_width: None,
+                    align: storage.align,
+                    bit_field: Some(crate::ir::types::BitField { offset: 0, width }),
                 });
             }
         }
+        if let Some(error) = self.pending_specifier_error(body) {
+            return Err(error);
+        }
         Ok(fields)
+    }
+
+    pub(super) fn parse_alignas_node(
+        &mut self,
+        node: &CppSyntaxNode,
+    ) -> Result<Option<usize>, String> {
+        let is_macro = is_kind(node, K::MacroCall);
+        if !is_macro && !is_kind(node, K::AlignasSpec) {
+            return Ok(None);
+        }
+        let tokens: Vec<_> = all_tokens(node).filter(|token| !is_trivia(token)).collect();
+        let expected = if is_macro { "_Alignas" } else { "alignas" };
+        if tokens.first().map(|token| token.text()) != Some(expected) {
+            return Ok(None);
+        }
+        let mut inner = tokens[1..].to_vec();
+        if inner
+            .first()
+            .is_some_and(|token| token.kind() == CppKind::Token(Tok::LeftParen))
+        {
+            inner.remove(0);
+        }
+        if inner
+            .last()
+            .is_some_and(|token| token.kind() == CppKind::Token(Tok::RightParen))
+        {
+            inner.pop();
+        }
+        if inner.is_empty() {
+            return Err(self.error(node, "_Alignas requires an argument"));
+        }
+        if let Ok(ty) = self.synthetic_type_from_tokens(&inner, node) {
+            if !self.program.types.is_complete(ty) || self.program.types.is_function(ty) {
+                return Err(self.error(node, "_Alignas type must be a complete object type"));
+            }
+            return Ok(Some(self.program.types.align_of(ty)));
+        }
+        let value_node = self.synthetic_initializer_value(&inner, node)?;
+        let expression = self.expression(&value_node)?;
+        let value = self.const_int(expression)?;
+        if value < 0 {
+            return Err(self.error(node, "alignment must be non-negative"));
+        }
+        let align =
+            usize::try_from(value).map_err(|_| self.error(node, "alignment is too large"))?;
+        if align > 0 && !align.is_power_of_two() {
+            return Err(self.error(node, "alignment must be a power of two"));
+        }
+        if align > 16 {
+            return Err(self.error(node, "alignment greater than 16 is not supported"));
+        }
+        Ok(Some(align))
     }
 
     fn enum_definition(&mut self, node: &CppSyntaxNode) -> Result<(), String> {
@@ -948,6 +1245,7 @@ impl Lowerer<'_> {
                             "const" => Qualifiers::CONST,
                             "volatile" => Qualifiers::VOLATILE,
                             "restrict" | "__restrict" | "__restrict__" => Qualifiers::RESTRICT,
+                            "_Atomic" => Qualifiers::ATOMIC,
                             _ => Qualifiers::NONE,
                         };
                         if !qualifiers.is_empty() {
@@ -975,25 +1273,87 @@ impl Lowerer<'_> {
         node: &CppSyntaxNode,
         base: TypeId,
     ) -> Result<(Option<String>, TypeId), String> {
-        if all_tokens(node).any(|token| !is_trivia(&token) && token.text() == "_Atomic") {
-            return Err(self.error(node, "_Atomic is not supported yet"));
-        }
-        let mut items = Vec::new();
-        Self::declarator_items(node, &mut items);
-        let mut position = 0;
-        let (name, ty) = self.parse_declarator_items(&items, &mut position, items.len(), base)?;
-        if position != items.len() {
-            return Err(self.error(node, "unsupported declarator syntax"));
-        }
+        let (name, ty, _, _) = self.declarator_type_in_mode(node, base, DeclaratorMode::Normal)?;
         Ok((name, ty))
     }
 
+    pub(super) fn declarator_type_definition(
+        &mut self,
+        node: &CppSyntaxNode,
+        base: TypeId,
+    ) -> Result<(Option<String>, TypeId, Option<CppSyntaxNode>), String> {
+        let (name, ty, _, functions) =
+            self.declarator_type_in_mode(node, base, DeclaratorMode::Normal)?;
+        let parameters = functions
+            .into_iter()
+            .rev()
+            .find_map(|(function, parameters)| (function == ty).then_some(parameters));
+        Ok((name, ty, parameters))
+    }
+
+    pub(super) fn declarator_type_local(
+        &mut self,
+        node: &CppSyntaxNode,
+        base: TypeId,
+    ) -> Result<(Option<String>, TypeId, Vec<ArrayBound>), String> {
+        let (name, ty, bounds, _) =
+            self.declarator_type_in_mode(node, base, DeclaratorMode::LocalVla)?;
+        Ok((name, ty, bounds))
+    }
+
+    fn declarator_type_parameter(
+        &mut self,
+        node: &CppSyntaxNode,
+        base: TypeId,
+    ) -> Result<(Option<String>, TypeId), String> {
+        let (name, ty, _, _) =
+            self.declarator_type_in_mode(node, base, DeclaratorMode::Parameter)?;
+        Ok((name, ty))
+    }
+
+    fn declarator_type_in_mode(
+        &mut self,
+        node: &CppSyntaxNode,
+        base: TypeId,
+        mode: DeclaratorMode,
+    ) -> Result<DeclaratorTypeData, String> {
+        let mut items = Vec::new();
+        Self::declarator_items(node, &mut items);
+        let mut position = 0;
+        let mut bounds = Vec::new();
+        let mut functions = Vec::new();
+        let (name, ty) = self.parse_declarator_items(
+            &items,
+            &mut position,
+            items.len(),
+            base,
+            mode,
+            &mut bounds,
+            &mut functions,
+        )?;
+        if position != items.len() {
+            return Err(self.error(node, "unsupported declarator syntax"));
+        }
+        if self.program.types.qualifiers(ty).is_atomic
+            && !(self.program.types.is_integer(ty)
+                || self.program.types.is_pointer(ty)
+                || self.program.types.is_float(ty))
+        {
+            return Err(self.error(node, "_Atomic is only supported for scalar types"));
+        }
+        Ok((name, ty, bounds, functions))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn parse_declarator_items(
         &mut self,
         items: &[DItem],
         position: &mut usize,
         end: usize,
         mut base: TypeId,
+        mode: DeclaratorMode,
+        bounds: &mut Vec<ArrayBound>,
+        functions: &mut Vec<(TypeId, CppSyntaxNode)>,
     ) -> Result<(Option<String>, TypeId), String> {
         while matches!(items.get(*position), Some(DItem::Star)) {
             base = self.program.types.pointer_to(base);
@@ -1042,10 +1402,18 @@ impl Lowerer<'_> {
                 })
                 .collect();
             for suffix in suffixes.iter().rev() {
-                base = self.apply_declarator_suffix(suffix, base)?;
+                base = self.apply_declarator_suffix(suffix, base, mode, bounds, functions)?;
             }
             let mut inner_position = open + 1;
-            let result = self.parse_declarator_items(items, &mut inner_position, close, base)?;
+            let result = self.parse_declarator_items(
+                items,
+                &mut inner_position,
+                close,
+                base,
+                mode,
+                bounds,
+                functions,
+            )?;
             if inner_position != close {
                 return Err("unbalanced parentheses in declarator".into());
             }
@@ -1076,23 +1444,44 @@ impl Lowerer<'_> {
                 })
                 .collect();
             for suffix in suffixes.iter().rev() {
-                base = self.apply_declarator_suffix(suffix, base)?;
+                base = self.apply_declarator_suffix(suffix, base, mode, bounds, functions)?;
             }
             *position = suffix_end;
             Ok((name, base))
         }
     }
 
-    fn apply_declarator_suffix(&mut self, suffix: &DItem, base: TypeId) -> Result<TypeId, String> {
+    fn apply_declarator_suffix(
+        &mut self,
+        suffix: &DItem,
+        base: TypeId,
+        mode: DeclaratorMode,
+        bounds: &mut Vec<ArrayBound>,
+        functions: &mut Vec<(TypeId, CppSyntaxNode)>,
+    ) -> Result<TypeId, String> {
         match suffix {
             DItem::Array(node) => {
+                if mode == DeclaratorMode::Parameter {
+                    return Ok(self.program.types.array_of(base, None));
+                }
                 let bound = node.children().next();
                 let length = if let Some(bound) = bound {
                     let expression = self.expression(&bound)?;
-                    let value = self.const_int(expression)?;
+                    let value = match self.const_int(expression) {
+                        Ok(value) => value,
+                        Err(_error) if mode == DeclaratorMode::LocalVla => {
+                            if !self.program.types.is_integer(self.ty_of(expression)) {
+                                return Err(self.error(&bound, "array bound must be an integer"));
+                            }
+                            bounds.push(ArrayBound::Variable(expression));
+                            return Ok(self.program.types.array_of(base, None));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let length = usize::try_from(value).map_err(|_| {
                         self.error(node, "array bound must be a non-negative integer")
                     })?;
+                    bounds.push(ArrayBound::Constant(length));
                     Some(length)
                 } else {
                     None
@@ -1110,11 +1499,13 @@ impl Lowerer<'_> {
                     variadic,
                     ..
                 } = self.parse_parameter_list(node)?;
-                Ok(self.program.types.function_type(FunctionType {
+                let function = self.program.types.function_type(FunctionType {
                     result: base,
                     parameters,
                     variadic,
-                }))
+                });
+                functions.push((function, node.clone()));
+                Ok(function)
             }
             _ => Ok(base),
         }
@@ -1134,7 +1525,29 @@ impl Lowerer<'_> {
             }
             Ok(ty)
         } else {
-            Ok(base)
+            let mut suffixes = Vec::new();
+            for suffix_node in node.children() {
+                if is_kind(&suffix_node, K::ArrayType) {
+                    suffixes.push(DItem::Array(suffix_node));
+                } else if is_kind(&suffix_node, K::FunctionType)
+                    && let Some(parameters) = child(&suffix_node, K::ParameterList)
+                {
+                    suffixes.push(DItem::Params(parameters));
+                }
+            }
+            let mut ty = base;
+            let mut bounds = Vec::new();
+            let mut functions = Vec::new();
+            for suffix in suffixes.iter().rev() {
+                ty = self.apply_declarator_suffix(
+                    suffix,
+                    ty,
+                    DeclaratorMode::Normal,
+                    &mut bounds,
+                    &mut functions,
+                )?;
+            }
+            Ok(ty)
         }
     }
 
@@ -1179,8 +1592,14 @@ impl Lowerer<'_> {
             if storage.is_static || storage.is_extern || storage.is_typedef {
                 return Err(self.error(parameter, "invalid parameter storage class"));
             }
+            if storage.is_thread_local || storage.align.is_some() {
+                return Err(self.error(
+                    parameter,
+                    "thread-local or alignment specifiers are not valid on a parameter",
+                ));
+            }
             let (ty, name) = if let Some(declarator) = child(parameter, K::Declarator) {
-                let (name, ty) = self.declarator_type(&declarator, base)?;
+                let (name, ty) = self.declarator_type_parameter(&declarator, base)?;
                 (ty, name)
             } else {
                 (base, None)

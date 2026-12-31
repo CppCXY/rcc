@@ -22,6 +22,11 @@ impl Emitter<'_, '_> {
             }
             StmtKind::Decl(declarations) => {
                 for (local, initializer) in declarations {
+                    if self.program.locals[local].vla.is_some() {
+                        self.allocate_vla_local(local)?;
+                        self.register_scoped_local(local);
+                        continue;
+                    }
                     if self.program.locals[local].storage != LocalStorage::Stack {
                         continue;
                     }
@@ -271,6 +276,7 @@ impl Emitter<'_, '_> {
                                 for part in &parts {
                                     values.push(self.load_aggregate_part(source, part, volatile)?);
                                 }
+                                self.release_all_vla_locals()?;
                                 self.terminated = true;
                                 self.builder.ins().return_(&values);
                             }
@@ -286,6 +292,7 @@ impl Emitter<'_, '_> {
                                     size,
                                     volatile,
                                 )?;
+                                self.release_all_vla_locals()?;
                                 self.terminated = true;
                                 self.builder.ins().return_(&[destination]);
                             }
@@ -301,10 +308,12 @@ impl Emitter<'_, '_> {
                     }
                     Some(value) => {
                         let value = self.eval_scalar(value)?;
+                        self.release_all_vla_locals()?;
                         self.terminated = true;
                         self.builder.ins().return_(&[value]);
                     }
                     None => {
+                        self.release_all_vla_locals()?;
                         self.terminated = true;
                         self.builder.ins().return_(&[]);
                     }
@@ -313,6 +322,39 @@ impl Emitter<'_, '_> {
             }
             StmtKind::Empty => Ok(()),
         }
+    }
+
+    fn allocate_vla_local(&mut self, local: LocalId) -> Result<(), String> {
+        let Some(vla) = self.program.locals[local].vla.clone() else {
+            return Ok(());
+        };
+        for dimension in &vla.dimensions {
+            if let hir::VlaDimension::Variable {
+                local: length_local,
+                expression,
+            } = dimension
+            {
+                let value = self.eval_scalar(*expression)?;
+                let ty = self.program.locals[*length_local].ty;
+                let slot = self.slot_for(*length_local)?;
+                let pointer_ty = self.ptr_ty();
+                let address = self.builder.ins().stack_addr(pointer_ty, slot, 0);
+                self.store_at(address, 0, ty, value)?;
+            }
+        }
+        let size_value = self.eval_scalar(vla.size_expression)?;
+        let size_ty = self.program.locals[vla.size_local].ty;
+        let size_slot = self.slot_for(vla.size_local)?;
+        let pointer_ty = self.ptr_ty();
+        let size_address = self.builder.ins().stack_addr(pointer_ty, size_slot, 0);
+        self.store_at(size_address, 0, size_ty, size_value)?;
+        let allocated = self.eval_scalar(vla.allocate_call)?;
+        let slot = self.slot_for(local)?;
+        let address = self.builder.ins().stack_addr(pointer_ty, slot, 0);
+        self.builder
+            .ins()
+            .store(self.mem_flags, allocated, address, 0);
+        Ok(())
     }
 
     pub(super) fn switch_statement(

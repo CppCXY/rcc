@@ -11,15 +11,23 @@ or behave differently from GCC and Clang.
   enums, typedefs, and function pointers.
 - `long` follows the target data model: 32 bits on Windows x64 and 64 bits on
   Linux x64.
+- Bit-fields with named, unnamed, and zero-width members. Consecutive
+  bit-fields share a storage unit of their declared integer type, reads apply
+  the bit mask and signedness of the field, and writes update the containing
+  unit without disturbing neighboring fields.
+- Automatic variable-length arrays with runtime bounds, runtime `sizeof`, and
+  full subscript chains, including multidimensional arrays. Array parameters
+  using the `int values[n]` spelling decay to pointers.
 - Global variables, including function-pointer, string, and aggregate
   initializers with relocations.
 - `extern`, `static`, block-scope `static` and `extern`, local variable
-  declarations, and aggregate/array initialization with strings and common
-  designated initializers.
+  declarations, `_Thread_local` objects, and aggregate/array initialization
+  with strings, wide strings, and chained designated initializers.
 
 ## Expressions
 
-- Integer, floating-point, character, and string literals.
+- Integer, floating-point, character, narrow, wide, and Unicode string
+  literals (`L`, `u`, `U`, and `u8`).
 - Arithmetic, bitwise, comparison, and logical operators, including
   short-circuit `&&` and `||`.
 - Conditional and comma expressions, assignment and compound assignment,
@@ -27,6 +35,9 @@ or behave differently from GCC and Clang.
 - `sizeof` and `_Alignof`.
 - Explicit and implicit numeric conversions, pointer arithmetic and
   subscripting, and `.`/`->` member access.
+- C11 `_Generic` selection. The controlling expression is converted as an
+  rvalue, the selected association is the only one evaluated, and duplicate
+  compatible associations or multiple defaults are rejected.
 
 ## Statements
 
@@ -38,6 +49,7 @@ with fallthrough, `break`, `continue`, `goto` and labels, declarations, and
 
 - Ordinary and recursive functions, indirect calls, function pointers, and
   computed goto.
+- Function definitions whose declared return type is a pointer to a function.
 - Windows x64: passing and returning structs and unions by value, variadic
   function definitions, variadic UCRT calls such as `printf` and `sprintf`, and
   GCC-style `__builtin_va_*` operations.
@@ -45,6 +57,9 @@ with fallthrough, `break`, `continue`, `goto` and labels, declarations, and
   register allocation, stack copying of large aggregates, `sret`,
   variadic `%al` setup, `__va_list_tag` register-save and overflow areas,
   `__builtin_va_*`, and `.eh_frame` generation.
+- `__builtin_va_arg` accepts complex type declarators, including function
+  pointers, pointers to arrays, and record types, and the va-list operand can be
+  any modifiable lvalue expression rather than only a plain identifier.
 
 ABI details for both targets are in [Platforms](platforms.md).
 
@@ -68,17 +83,28 @@ MSVC declaration decorations, including `__declspec(...)`, `__cdecl`,
 
 ## Type qualifiers
 
-`const`, `volatile`, and `restrict` are part of the type model and are
-propagated through objects, pointers, members, and memory accesses.
+`const`, `volatile`, `restrict`, and `_Atomic` are part of the type model and
+are propagated through objects, pointers, members, and memory accesses.
 
 - Assignments, compound assignments, and increments of read-only lvalues are
   rejected.
 - `volatile` locals are not promoted to SSA values, and volatile scalar and
   aggregate accesses use volatile memory flags.
+- `_Atomic` is accepted as a type specifier (`_Atomic int`, `_Atomic(int)`) or
+  qualifier (`int * _Atomic`). Scalar atomic loads and stores use target atomic
+  instructions. Atomic integer and pointer compound assignments and increments
+  use atomic read-modify-write operations for `+`, `-`, `&`, `|`, and `^`.
+  Floating-point atomic objects support atomic loads and stores, but not
+  compound assignment. Atomic aggregates, atomic bit-fields, and floating-point
+  or Boolean atomic increment/compound operations are rejected with an explicit
+  diagnostic. GCC `__atomic_*`/`__sync_*` builtins and the library wrappers in
+  `stdatomic.h` are not implemented.
+- `_Thread_local` objects use the target TLS model on Windows and Linux.
+- `_Alignas` is applied to globals, automatic locals, and record fields. It
+  accepts an integer constant expression or a type name, and supports
+  alignments up to 16 bytes.
 - `restrict` is represented in the type but does not currently drive
   alias-based optimization.
-- C11 `_Atomic` is not implemented; atomic declarations produce an explicit
-  error. rcc does not silently treat `_Atomic` as a non-atomic object.
 - Full const-correctness diagnostics are not implemented.
 
 ## Limitations
@@ -92,16 +118,29 @@ The following limits apply to the current implementation:
   returning such an aggregate requires x87 `st0` and its definitions and calls
   are rejected. On Windows, `long double` is implemented as the 8-byte
   `double`.
-- **Other types and members:** `_Float16`, `_Complex`, `__int128`, and
-  bitfields are not supported. `_Float128` and `__float128` appear in Linux
-  headers only as parse-time mappings to a placeholder type and cannot be
-  evaluated reliably.
-- **Language features:** variable-length arrays, wide strings, C11 `_Generic`,
-  and thread-local storage are not supported.
-- **Declarations and layout:** `_Alignas` alignment semantics are not applied,
-  and `#pragma pack` is ignored; layout uses natural alignment. System-header
-  `inline`/`__inline` function definitions are skipped, so calls to them may
-  fail as undeclared or at link time.
+- **Other types:** `_Float16`, `_Complex`, and `__int128` are not supported.
+  `_Float128` and `__float128` appear in Linux headers only as parse-time
+  mappings to a placeholder type and cannot be evaluated reliably.
+- **Variable-length arrays:** automatic VLAs are allocated with `malloc` and
+  released on normal scope exit, `break`, `continue`, `goto`, and `return`.
+  A `longjmp` that leaves the scope bypasses that cleanup. VLA typedefs,
+  runtime-bound type names in `sizeof(int[n])`, and using a row of a
+  multidimensional VLA as a pointer (for example `a[i]` without the remaining
+  subscripts) are not supported. Jumping into a VLA scope is not diagnosed.
+- **Atomic and thread-local details:** atomic objects are limited to scalar
+  integer, pointer, `float`, and `double` types. Atomic floating-point
+  compound assignment, atomic aggregates, atomic bit-fields, and atomic
+  Boolean increment/compound operations are rejected. Block-scope
+  `_Thread_local` objects must also be `static` or `extern`.
+- **String encodings:** adjacent string literals with different encodings are
+  rejected. In C23 modes `u8` uses an unsigned 8-bit element type rather than a
+  distinct `char8_t` type.
+- **Declarations and layout:** `_Alignas` supports alignments up to 16 bytes and
+  rejects weaker-than-natural alignments, VLAs, bit-fields, functions,
+  typedefs, and parameters. `#pragma pack` is ignored; layout uses natural
+  alignment, `_Alignas` field alignment, and record-level `__declspec(align)`
+  alignment. System-header `inline`/`__inline` function definitions are
+  skipped, so calls to them may fail as undeclared or at link time.
 - **Diagnostics:** rcc does not implement all C semantic diagnostics, including
   every undefined-behavior check or complete prototype-compatibility check. It
   reports the first parsing or type error with source file and line/column

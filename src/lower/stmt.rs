@@ -1,5 +1,6 @@
 use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
+use super::decl::ArrayBound;
 use super::{
     Lowerer, Scope, StmtKind, SwitchContext, Tok, child, children, direct_tokens, identifier,
     is_kind, is_trivia, offset, single_child,
@@ -110,13 +111,26 @@ impl Lowerer<'_> {
             if is_kind(&child, K::EmptyStat) {
                 continue;
             }
+            if self.macro_specifier(&child)? {
+                continue;
+            }
             match self.statement(&child) {
-                Ok(statement) => statements.push(statement),
+                Ok(statement) => {
+                    if let Some(error) = self.pending_specifier_error(&child) {
+                        self.scopes.pop();
+                        return Err(error);
+                    }
+                    statements.push(statement);
+                }
                 Err(error) => {
                     self.scopes.pop();
                     return Err(error);
                 }
             }
+        }
+        if let Some(error) = self.pending_specifier_error(node) {
+            self.scopes.pop();
+            return Err(error);
         }
         self.scopes.pop();
         Ok(self.add_stmt(StmtKind::Block(statements), at))
@@ -127,6 +141,15 @@ impl Lowerer<'_> {
         let specs = child(node, K::DeclSpecifierSeq)
             .ok_or_else(|| self.error(node, "local declaration has no type"))?;
         let (base, storage) = self.parse_specifiers(&specs)?;
+        if storage.is_typedef && storage.align.is_some() {
+            return Err(self.error(&specs, "alignment specifier cannot be applied to a typedef"));
+        }
+        if storage.is_thread_local && !storage.is_static && !storage.is_extern {
+            return Err(self.error(
+                &specs,
+                "block-scope thread-local variable must be static or extern",
+            ));
+        }
         let initializers: Vec<_> = children(node, K::InitDeclarator).collect();
         if storage.is_typedef {
             for init in initializers {
@@ -145,9 +168,32 @@ impl Lowerer<'_> {
         for init in initializers {
             let declarator = child(&init, K::Declarator)
                 .ok_or_else(|| self.error(&init, "invalid local declarator"))?;
-            let (name, raw_ty) = self.declarator_type(&declarator, base)?;
+            let (name, raw_ty, bounds) = self.declarator_type_local(&declarator, base)?;
             let name = name.ok_or_else(|| self.error(&declarator, "variable needs a name"))?;
             let initializer = child(&init, K::Initializer);
+            let variably_modified = bounds
+                .iter()
+                .any(|bound| matches!(bound, ArrayBound::Variable(_)));
+            if let Some(align) = storage.align {
+                if self.program.types.is_function(raw_ty) {
+                    return Err(self.error(
+                        &declarator,
+                        "alignment specifier cannot be applied to a function",
+                    ));
+                }
+                if variably_modified {
+                    return Err(self.error(
+                        &declarator,
+                        "alignment specifier on a variable length array is not supported",
+                    ));
+                }
+                if align < self.program.types.align_of(raw_ty) {
+                    return Err(self.error(
+                        &declarator,
+                        "alignment specifier is weaker than the type's natural alignment",
+                    ));
+                }
+            }
 
             if self.program.types.is_function(raw_ty) {
                 if initializer.is_some() {
@@ -169,8 +215,20 @@ impl Lowerer<'_> {
             }
 
             if storage.is_static {
-                let global =
-                    self.declare_static_local(&name, raw_ty, initializer.as_ref(), offset(&init))?;
+                if variably_modified {
+                    return Err(self.error(
+                        &declarator,
+                        "variable length array cannot have static storage",
+                    ));
+                }
+                let global = self.declare_static_local(
+                    &name,
+                    raw_ty,
+                    initializer.as_ref(),
+                    storage.is_thread_local,
+                    storage.align,
+                    offset(&init),
+                )?;
                 let ty = self.program.globals[global].ty;
                 let local = self.program.locals.len();
                 self.program.locals.push(Local {
@@ -178,6 +236,8 @@ impl Lowerer<'_> {
                     ty,
                     storage: LocalStorage::Global(global),
                     offset: offset(&init),
+                    align: None,
+                    vla: None,
                 });
                 self.scopes
                     .last_mut()
@@ -189,6 +249,12 @@ impl Lowerer<'_> {
             }
 
             if storage.is_extern {
+                if variably_modified {
+                    return Err(self.error(
+                        &declarator,
+                        "variable length array cannot have extern storage",
+                    ));
+                }
                 if initializer.is_some() {
                     return Err(self.error(&init, "block-scope extern cannot have an initializer"));
                 }
@@ -200,6 +266,8 @@ impl Lowerer<'_> {
                     ty,
                     storage: LocalStorage::Global(global),
                     offset: offset(&init),
+                    align: None,
+                    vla: None,
                 });
                 self.scopes
                     .last_mut()
@@ -223,12 +291,23 @@ impl Lowerer<'_> {
                 ty: raw_ty,
                 storage: LocalStorage::Stack,
                 offset: offset(&init),
+                align: storage.align,
+                vla: None,
             });
             self.scopes
                 .last_mut()
                 .expect("scope")
                 .vars
                 .insert(name, local);
+
+            if variably_modified {
+                if initializer.is_some() {
+                    return Err(self.error(&init, "variable length array cannot be initialized"));
+                }
+                self.install_vla(local, raw_ty, bounds, offset(&init))?;
+                declarations.push((local, None));
+                continue;
+            }
 
             let lowered: Option<Initializer> = if let Some(initializer) = initializer.as_ref() {
                 let (completed, init) = self.lower_initializer(initializer, raw_ty)?;
@@ -395,6 +474,9 @@ impl Lowerer<'_> {
                 continue;
             }
             let child = element.as_node().expect("node").clone();
+            if state == 0 && self.macro_specifier(&child)? {
+                continue;
+            }
             let result = match state {
                 0 => self.statement(&child).map(|stmt| init = Some(stmt)),
                 1 => {
@@ -402,7 +484,7 @@ impl Lowerer<'_> {
                         single_child(&child)
                             .ok_or_else(|| self.error(&child, "invalid for condition"))?
                     } else {
-                        child
+                        child.clone()
                     };
                     self.condition_expression(&expression)
                         .map(|expr| condition = Some(expr))
@@ -412,7 +494,7 @@ impl Lowerer<'_> {
                         single_child(&child)
                             .ok_or_else(|| self.error(&child, "invalid for step"))?
                     } else {
-                        child
+                        child.clone()
                     };
                     self.expression(&expression).map(|expr| step = Some(expr))
                 }
@@ -427,6 +509,14 @@ impl Lowerer<'_> {
                 self.scopes.pop();
                 return Err(error);
             }
+            if let Some(error) = self.pending_specifier_error(&child) {
+                self.scopes.pop();
+                return Err(error);
+            }
+        }
+        if let Some(error) = self.pending_specifier_error(node) {
+            self.scopes.pop();
+            return Err(error);
         }
         self.scopes.pop();
         let body = body.ok_or_else(|| self.error(node, "for has no body"))?;

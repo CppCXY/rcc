@@ -33,6 +33,31 @@ pub struct Local {
     pub ty: TypeId,
     pub storage: LocalStorage,
     pub offset: usize,
+    pub align: Option<usize>,
+    pub vla: Option<VlaInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VlaInfo {
+    /// Innermost element type of the variable-length array.
+    pub element: TypeId,
+    /// Dimensions from outermost to innermost. Constant dimensions carry no
+    /// runtime length local.
+    pub dimensions: Vec<VlaDimension>,
+    /// Evaluation of the total object size, in bytes.
+    pub size_expression: ExprId,
+    /// Hidden local receiving the total object size.
+    pub size_local: LocalId,
+    /// A prepared call to `malloc` with the size local as its argument.
+    pub allocate_call: ExprId,
+    /// A prepared call to `free` with this array's base pointer.
+    pub free_call: ExprId,
+}
+
+#[derive(Clone, Debug)]
+pub enum VlaDimension {
+    Constant(usize),
+    Variable { local: LocalId, expression: ExprId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +71,8 @@ pub struct Global {
     pub name: String,
     pub ty: TypeId,
     pub is_static: bool,
+    pub is_thread_local: bool,
+    pub align: Option<usize>,
     /// `false` for an `extern` declaration that was never defined in this unit.
     pub defined: bool,
     pub init: Option<GlobalInit>,
@@ -104,6 +131,13 @@ pub enum InitOp {
     Copy {
         offset: usize,
         ty: TypeId,
+        value: ExprId,
+    },
+    BitField {
+        offset: usize,
+        ty: TypeId,
+        bit_offset: u32,
+        bit_width: u32,
         value: ExprId,
     },
     Bytes {
@@ -204,11 +238,14 @@ pub enum ExprKind {
     Function(FunctionId),
     String(Vec<u8>),
     LabelAddress(u64),
+    /// Mark an expression as a non-lvalue value without changing its type.
+    Rvalue(ExprId),
     Decay(ExprId),
     Deref(ExprId),
     Member {
         base: ExprId,
         offset: usize,
+        bit_field: Option<types::BitField>,
     },
     AddressOf(ExprId),
     Index {

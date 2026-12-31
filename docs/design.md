@@ -99,11 +99,18 @@ separate recursive expression or statement tree that must afterwards be
 flattened. CST traversal itself remains recursive, so the compiler runs on a
 worker thread with a 128 MiB stack to handle deeply nested input.
 
-Type interning includes qualifiers. `const`, `volatile`, and `restrict` are
-carried on the type, propagated through pointers, members, and accesses, and
-consulted during code generation. `volatile` locals are not promoted to SSA
-values, and volatile accesses use volatile memory flags. C11 `_Atomic` is
-rejected rather than treated as an ordinary object.
+Type interning includes qualifiers. `const`, `volatile`, `restrict`, and
+`_Atomic` are carried on the type, propagated through pointers, members, and
+accesses, and consulted during code generation. `volatile` and `_Atomic` locals
+are not promoted to SSA values, and volatile accesses use volatile memory
+flags. Atomic scalar loads and stores use Cranelift atomic memory operations;
+integer and pointer read-modify-write updates use `atomic_rmw`.
+
+Thread-local globals use the target TLS model (`coff` on Windows and `elf_gd`
+on Linux). Variable-length arrays keep their runtime dimensions and total size
+in hidden locals; automatic storage is allocated for the VLA local and released
+by the existing lexical-scope cleanup paths used by `break`, `continue`, `goto`,
+and `return`.
 
 ### Backend and ABI
 

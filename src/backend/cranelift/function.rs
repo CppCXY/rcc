@@ -171,6 +171,20 @@ pub(super) fn define_function(
             let variable = emitter.builder.declare_var(ir_ty);
             emitter.variables.insert(local, variable);
         }
+        let mut vla_locals = Vec::new();
+        if let Some(body) = function.body {
+            collect_vla_locals(program, body, &mut vla_locals);
+        }
+        for local in vla_locals {
+            let slot = emitter.slot_for(local)?;
+            let pointer_ty = emitter.ptr_ty();
+            let address = emitter.builder.ins().stack_addr(pointer_ty, slot, 0);
+            let zero = emitter.builder.ins().iconst(pointer_ty, 0);
+            emitter
+                .builder
+                .ins()
+                .store(emitter.mem_flags, zero, address, 0);
+        }
 
         let mut argument_index = usize::from(function_plan.sret);
         if function_plan.sret {
@@ -648,4 +662,49 @@ fn deferred_table_indices(
         }
     }
     deferred
+}
+
+fn collect_vla_locals(program: &hir::Program, statement: StmtId, out: &mut Vec<LocalId>) {
+    match &program.stmt(statement).kind {
+        hir::StmtKind::Block(statements) => {
+            for statement in statements {
+                collect_vla_locals(program, *statement, out);
+            }
+        }
+        hir::StmtKind::Decl(declarations) => {
+            for (local, _) in declarations {
+                if program.locals[*local].vla.is_some() && !out.contains(local) {
+                    out.push(*local);
+                }
+            }
+        }
+        hir::StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_vla_locals(program, *then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_vla_locals(program, *else_branch, out);
+            }
+        }
+        hir::StmtKind::While { body, .. } | hir::StmtKind::DoWhile { body, .. } => {
+            collect_vla_locals(program, *body, out);
+        }
+        hir::StmtKind::For { init, body, .. } => {
+            if let Some(init) = init {
+                collect_vla_locals(program, *init, out);
+            }
+            collect_vla_locals(program, *body, out);
+        }
+        hir::StmtKind::Switch { body, .. } => collect_vla_locals(program, *body, out),
+        hir::StmtKind::Expr(_)
+        | hir::StmtKind::Label(_)
+        | hir::StmtKind::Goto(_)
+        | hir::StmtKind::ComputedGoto(_)
+        | hir::StmtKind::Break
+        | hir::StmtKind::Continue
+        | hir::StmtKind::Return(_)
+        | hir::StmtKind::Empty => {}
+    }
 }

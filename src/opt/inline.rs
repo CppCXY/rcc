@@ -193,7 +193,10 @@ impl<'a> Scan<'a> {
 
     fn initializer(&mut self, initializer: &Initializer) {
         for op in &initializer.ops {
-            if let InitOp::Store { value, .. } | InitOp::Copy { value, .. } = op {
+            if let InitOp::Store { value, .. }
+            | InitOp::Copy { value, .. }
+            | InitOp::BitField { value, .. } = op
+            {
                 self.expression(*value);
             }
         }
@@ -288,6 +291,7 @@ impl<'a> Scan<'a> {
             ExprKind::LabelAddress(_) => self.valid = false,
             ExprKind::Decay(value)
             | ExprKind::Deref(value)
+            | ExprKind::Rvalue(value)
             | ExprKind::AddressOf(value)
             | ExprKind::Cast(value)
             | ExprKind::Unary { operand: value, .. }
@@ -380,6 +384,7 @@ impl Inliner<'_> {
         ty: TypeId,
         storage: LocalStorage,
         offset: usize,
+        align: Option<usize>,
     ) -> LocalId {
         let id = self.program.locals.len();
         self.program.locals.push(Local {
@@ -387,6 +392,8 @@ impl Inliner<'_> {
             ty,
             storage,
             offset,
+            align,
+            vla: None,
         });
         id
     }
@@ -396,7 +403,7 @@ impl Inliner<'_> {
             return new;
         }
         let data = self.program.locals[old].clone();
-        let new = self.new_local(data.name, data.ty, data.storage, data.offset);
+        let new = self.new_local(data.name, data.ty, data.storage, data.offset, data.align);
         context.locals.insert(old, new);
         new
     }
@@ -626,6 +633,14 @@ impl Inliner<'_> {
                     self.push_expr(ExprKind::Decay(new_inner), ty, offset)
                 }
             }
+            ExprKind::Rvalue(inner) => {
+                let new_inner = self.rewrite_expression(inner, prefix)?;
+                if new_inner == inner {
+                    Ok(id)
+                } else {
+                    self.push_expr(ExprKind::Rvalue(new_inner), ty, offset)
+                }
+            }
             ExprKind::Deref(inner) => {
                 let new_inner = self.rewrite_expression(inner, prefix)?;
                 if new_inner == inner {
@@ -653,6 +668,7 @@ impl Inliner<'_> {
             ExprKind::Member {
                 base,
                 offset: member_offset,
+                bit_field,
             } => {
                 let new_base = self.rewrite_expression(base, prefix)?;
                 if new_base == base {
@@ -662,6 +678,7 @@ impl Inliner<'_> {
                         ExprKind::Member {
                             base: new_base,
                             offset: member_offset,
+                            bit_field,
                         },
                         ty,
                         offset,
@@ -791,6 +808,7 @@ impl Inliner<'_> {
             result_ty,
             LocalStorage::Stack,
             offset,
+            None,
         );
         let result_expression = self.push_expr(ExprKind::Local(result_local), result_ty, offset)?;
         let end_label = format!("{INLINE_END_LABEL_PREFIX}{}_{}", self.caller, site);
@@ -845,7 +863,10 @@ impl Inliner<'_> {
     ) -> Result<Initializer, String> {
         let mut cloned = initializer.clone();
         for op in &mut cloned.ops {
-            if let InitOp::Store { value, .. } | InitOp::Copy { value, .. } = op {
+            if let InitOp::Store { value, .. }
+            | InitOp::Copy { value, .. }
+            | InitOp::BitField { value, .. } = op
+            {
                 *value = self.clone_expression(context, *value)?;
             }
         }
@@ -980,11 +1001,17 @@ impl Inliner<'_> {
             ExprKind::Global(global) => ExprKind::Global(global),
             ExprKind::Function(function) => ExprKind::Function(function),
             ExprKind::String(bytes) => ExprKind::String(bytes),
+            ExprKind::Rvalue(inner) => ExprKind::Rvalue(self.clone_expression(context, inner)?),
             ExprKind::Decay(inner) => ExprKind::Decay(self.clone_expression(context, inner)?),
             ExprKind::Deref(inner) => ExprKind::Deref(self.clone_expression(context, inner)?),
-            ExprKind::Member { base, offset } => ExprKind::Member {
+            ExprKind::Member {
+                base,
+                offset,
+                bit_field,
+            } => ExprKind::Member {
                 base: self.clone_expression(context, base)?,
                 offset,
+                bit_field,
             },
             ExprKind::AddressOf(inner) => {
                 ExprKind::AddressOf(self.clone_expression(context, inner)?)

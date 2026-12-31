@@ -882,7 +882,8 @@ mod tests {
                 name: Some((*name).into()),
                 ty: *ty,
                 offset: 0,
-                bit_width: None,
+                align: None,
+                bit_field: None,
             });
         }
         types.finish_record(id).unwrap();
@@ -896,7 +897,8 @@ mod tests {
                 name: Some((*name).into()),
                 ty: *ty,
                 offset: 0,
-                bit_width: None,
+                align: None,
+                bit_field: None,
             });
         }
         types.finish_record(id).unwrap();

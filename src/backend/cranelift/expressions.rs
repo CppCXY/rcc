@@ -195,6 +195,7 @@ impl Emitter<'_, '_> {
                         | hir::ExprKind::Conditional { .. }
                         | hir::ExprKind::Comma(_)
                         | hir::ExprKind::VaArg { .. }
+                        | hir::ExprKind::Rvalue(_)
                 ) {
                     let _ = self.addr(expression)?;
                 }
@@ -280,6 +281,11 @@ impl Emitter<'_, '_> {
                 }
             }
             hir::ExprKind::Local(local) => {
+                if self.program.locals[local].vla.is_some() {
+                    return Err(self
+                        .frontend
+                        .error(at, "variable length array used without decay"));
+                }
                 if let Some(variable) = self.variables.get(&local).copied() {
                     self.builder.use_var(variable)
                 } else {
@@ -290,8 +296,19 @@ impl Emitter<'_, '_> {
             hir::ExprKind::Global(_)
             | hir::ExprKind::String(_)
             | hir::ExprKind::Deref(_)
-            | hir::ExprKind::Member { .. }
             | hir::ExprKind::Index { .. } => {
+                let address = self.addr(expression)?;
+                self.load_at(address, 0, ty)?
+            }
+            hir::ExprKind::Member {
+                base,
+                offset,
+                bit_field: Some(bit_field),
+            } => {
+                let address = self.bit_field_address(base, offset)?;
+                self.load_bit_field(address, ty, bit_field)?
+            }
+            hir::ExprKind::Member { .. } => {
                 let address = self.addr(expression)?;
                 self.load_at(address, 0, ty)?
             }
@@ -299,6 +316,7 @@ impl Emitter<'_, '_> {
                 return Err(self.frontend.error(at, "function used without decay"));
             }
             hir::ExprKind::Decay(inner) | hir::ExprKind::AddressOf(inner) => self.addr(inner)?,
+            hir::ExprKind::Rvalue(inner) => self.eval_scalar(inner)?,
             hir::ExprKind::Cast(inner) => {
                 let inner_ty = self.ty(inner);
                 if let Some(value) = self.extended_memory_load(inner, inner_ty, ty)? {
@@ -432,7 +450,17 @@ impl Emitter<'_, '_> {
             {
                 self.addr(inner)
             }
-            hir::ExprKind::Member { base, offset } => {
+            hir::ExprKind::Rvalue(inner) => self.addr(inner),
+            hir::ExprKind::Member {
+                base,
+                offset,
+                bit_field,
+            } => {
+                if bit_field.is_some() {
+                    return Err(self
+                        .frontend
+                        .error(node.offset, "cannot take the address of a bit-field"));
+                }
                 let base = self.addr(base)?;
                 if offset == 0 {
                     Ok(base)
@@ -857,7 +885,10 @@ impl Emitter<'_, '_> {
         let addressable = matches!(
             self.program.expr(expression).kind,
             hir::ExprKind::Deref(_)
-                | hir::ExprKind::Member { .. }
+                | hir::ExprKind::Member {
+                    bit_field: None,
+                    ..
+                }
                 | hir::ExprKind::Index { .. }
                 | hir::ExprKind::Global(_)
         );

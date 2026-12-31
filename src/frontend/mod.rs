@@ -113,8 +113,25 @@ pub struct Frontend {
     pub tree: CppSyntaxTree,
     pub text: String,
     pub warnings: Vec<String>,
+    standard: CStandard,
     files: Vec<FileInfo>,
     spans: Vec<UnitSpan>,
+}
+
+impl Frontend {
+    /// Parse a synthetic fragment with the same language configuration as the
+    /// original unit. Callers preserve source offsets in the synthetic text so
+    /// diagnostics continue to point at the original file.
+    pub(crate) fn parse_synthetic(&self, text: &str) -> CppSyntaxTree {
+        let parser_config = ParserConfig::default()
+            .with_language(features::LanguageConfig::new().with_standard(self.standard.features()))
+            .with_dialect(Dialect::Gnu);
+        CppParser::parse(text, parser_config)
+    }
+
+    pub(crate) fn standard(&self) -> CStandard {
+        self.standard
+    }
 }
 
 impl Frontend {
@@ -326,6 +343,7 @@ pub fn parse_with_options(
         tree,
         text,
         warnings: preprocessor.warnings,
+        standard: options.standard,
         files: preprocessor.files,
         spans: preprocessor.spans,
     })

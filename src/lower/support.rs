@@ -1,4 +1,4 @@
-use cpp_parser::{CppKind, CppSyntaxNode, CppTokenKind as T};
+use cpp_parser::{CppKind, CppSyntaxNode, CppSyntaxToken, CppTokenKind as T};
 
 use super::{
     ConstValue, all_tokens, identifier, is_calling_convention, is_kind, is_trivia, single_child,
@@ -408,7 +408,211 @@ pub(super) fn parse_char_literal(text: &str) -> Result<i128, String> {
     Ok(value)
 }
 
-pub(super) fn string_literal_bytes(node: &CppSyntaxNode) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StringPrefix {
+    Narrow,
+    Utf8,
+    Wide,
+    Utf16,
+    Utf32,
+}
+
+pub(super) struct StringLiteral {
+    pub prefix: StringPrefix,
+    pub unit_size: usize,
+    pub unit_count: usize,
+    pub bytes: Vec<u8>,
+}
+
+fn split_string_token(text: &str) -> Result<(StringPrefix, &str), String> {
+    let (prefix, rest) = if let Some(rest) = text.strip_prefix("u8") {
+        (StringPrefix::Utf8, rest)
+    } else if let Some(rest) = text.strip_prefix('u') {
+        (StringPrefix::Utf16, rest)
+    } else if let Some(rest) = text.strip_prefix('U') {
+        (StringPrefix::Utf32, rest)
+    } else if let Some(rest) = text.strip_prefix('L') {
+        (StringPrefix::Wide, rest)
+    } else {
+        (StringPrefix::Narrow, text)
+    };
+    let content = rest
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or_else(|| "invalid string literal".to_string())?;
+    Ok((prefix, content))
+}
+
+fn split_character_token(text: &str) -> Result<(StringPrefix, String), String> {
+    let (prefix, rest) = if let Some(rest) = text.strip_prefix("u8'") {
+        (StringPrefix::Utf8, rest)
+    } else if let Some(rest) = text.strip_prefix("u'") {
+        (StringPrefix::Utf16, rest)
+    } else if let Some(rest) = text.strip_prefix("U'") {
+        (StringPrefix::Utf32, rest)
+    } else if let Some(rest) = text.strip_prefix("L'") {
+        (StringPrefix::Wide, rest)
+    } else {
+        (StringPrefix::Narrow, &text[1..])
+    };
+    let content = rest
+        .strip_suffix('\'')
+        .ok_or_else(|| "invalid character literal".to_string())?;
+    if prefix == StringPrefix::Narrow && !text.starts_with('\'') {
+        return Err("invalid character literal".into());
+    }
+    Ok((prefix, content.to_string()))
+}
+
+fn prefix_unit_size(prefix: StringPrefix, wchar_bytes: u8) -> usize {
+    match prefix {
+        StringPrefix::Narrow | StringPrefix::Utf8 => 1,
+        StringPrefix::Utf16 => 2,
+        StringPrefix::Utf32 => 4,
+        StringPrefix::Wide => usize::from(wchar_bytes),
+    }
+}
+
+fn push_code_unit(units: &mut Vec<u32>, value: u32, unit_size: usize) -> Result<(), String> {
+    let limit = match unit_size {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => u32::MAX,
+        _ => return Err("unsupported wide character size".into()),
+    };
+    if value > limit {
+        return Err("character escape is out of range for its encoding".into());
+    }
+    units.push(value);
+    Ok(())
+}
+
+fn push_code_point(units: &mut Vec<u32>, value: u32, unit_size: usize) -> Result<(), String> {
+    match unit_size {
+        1 => push_code_unit(units, value, 1),
+        2 => {
+            if value <= 0xffff {
+                units.push(value);
+            } else if value <= 0x10ffff {
+                let adjusted = value - 0x10000;
+                units.push(0xd800 + (adjusted >> 10));
+                units.push(0xdc00 + (adjusted & 0x3ff));
+            } else {
+                return Err("Unicode code point is out of range".into());
+            }
+            Ok(())
+        }
+        4 => {
+            if let Some(character) = char::from_u32(value) {
+                units.push(character as u32);
+                Ok(())
+            } else {
+                Err("Unicode code point is invalid".into())
+            }
+        }
+        _ => Err("unsupported wide character size".into()),
+    }
+}
+
+fn decode_wide_content(content: &str, unit_size: usize) -> Result<Vec<u32>, String> {
+    let bytes = content.as_bytes();
+    let mut units = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'\\' {
+                index += 1;
+            }
+            let segment = std::str::from_utf8(&bytes[start..index])
+                .map_err(|_| "string literal is not valid UTF-8".to_string())?;
+            for character in segment.chars() {
+                push_code_point(&mut units, character as u32, unit_size)?;
+            }
+            continue;
+        }
+        index += 1;
+        let escape = *bytes
+            .get(index)
+            .ok_or_else(|| "unfinished string escape".to_string())?;
+        index += 1;
+        let simple = match escape {
+            b'\'' => Some(0x27),
+            b'"' => Some(0x22),
+            b'?' => Some(0x3f),
+            b'\\' => Some(0x5c),
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(10),
+            b'r' => Some(13),
+            b't' => Some(9),
+            b'v' => Some(11),
+            _ => None,
+        };
+        if let Some(value) = simple {
+            push_code_point(&mut units, value, unit_size)?;
+            continue;
+        }
+        if escape.is_ascii_digit() && escape < b'8' {
+            let mut value = u32::from(escape - b'0');
+            for _ in 0..2 {
+                match bytes.get(index) {
+                    Some(next @ b'0'..=b'7') => {
+                        value = value * 8 + u32::from(*next - b'0');
+                        index += 1;
+                    }
+                    _ => break,
+                }
+            }
+            push_code_unit(&mut units, value, unit_size)?;
+            continue;
+        }
+        if escape == b'x' {
+            let start = index;
+            let mut value = 0u32;
+            while let Some(digit) = bytes
+                .get(index)
+                .and_then(|byte| (*byte as char).to_digit(16))
+            {
+                value = value
+                    .checked_mul(16)
+                    .and_then(|value| value.checked_add(digit))
+                    .ok_or_else(|| "hexadecimal string escape is out of range".to_string())?;
+                index += 1;
+            }
+            if index == start {
+                return Err("hexadecimal string escape has no digits".into());
+            }
+            push_code_unit(&mut units, value, unit_size)?;
+            continue;
+        }
+        if escape == b'u' || escape == b'U' {
+            let digits = if escape == b'u' { 4 } else { 8 };
+            let value = read_hex_digits(bytes, &mut index, digits, "Unicode escape")?;
+            if char::from_u32(value).is_none() {
+                return Err("Unicode escape is not a valid code point".into());
+            }
+            push_code_point(&mut units, value, unit_size)?;
+            continue;
+        }
+        return Err(format!("unsupported string escape \\{}", escape as char));
+    }
+    Ok(units)
+}
+
+fn encode_units(units: &[u32], unit_size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(units.len() * unit_size);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes()[..unit_size]);
+    }
+    bytes
+}
+
+pub(super) fn string_literal_info(
+    node: &CppSyntaxNode,
+    wchar_bytes: u8,
+) -> Option<Result<StringLiteral, String>> {
     if !is_kind(node, cpp_parser::CppSyntaxKind::LiteralExpr) {
         return None;
     }
@@ -420,13 +624,67 @@ pub(super) fn string_literal_bytes(node: &CppSyntaxNode) -> Option<Vec<u8>> {
     {
         return None;
     }
+    Some(decode_string_literal_tokens(&tokens, wchar_bytes))
+}
+
+fn decode_string_literal_tokens(
+    tokens: &[CppSyntaxToken],
+    wchar_bytes: u8,
+) -> Result<StringLiteral, String> {
+    let mut prefix = None;
     let mut bytes = Vec::new();
+    let mut unit_count = 0usize;
+    let mut unit_size = 0usize;
     for token in tokens {
-        if decode_string(token.text(), &mut bytes).is_err() {
-            return None;
+        let (token_prefix, content) = split_string_token(token.text())?;
+        if let Some(prefix) = prefix {
+            if prefix != token_prefix {
+                return Err("adjacent string literals use different encodings".into());
+            }
+        } else {
+            prefix = Some(token_prefix);
+        }
+        let token_unit_size = prefix_unit_size(token_prefix, wchar_bytes);
+        if unit_size != 0 && unit_size != token_unit_size {
+            return Err("adjacent string literals use different encodings".into());
+        }
+        unit_size = token_unit_size;
+        match token_prefix {
+            StringPrefix::Narrow | StringPrefix::Utf8 => {
+                let mut decoded = Vec::new();
+                decode_string(token.text(), &mut decoded)?;
+                unit_count += decoded.len();
+                bytes.extend_from_slice(&decoded);
+            }
+            StringPrefix::Wide | StringPrefix::Utf16 | StringPrefix::Utf32 => {
+                let units = decode_wide_content(content, token_unit_size)?;
+                unit_count += units.len();
+                bytes.extend_from_slice(&encode_units(&units, token_unit_size));
+            }
         }
     }
-    Some(bytes)
+    Ok(StringLiteral {
+        prefix: prefix.unwrap_or(StringPrefix::Narrow),
+        unit_size,
+        unit_count,
+        bytes,
+    })
+}
+
+pub(super) fn parse_character_literal(
+    text: &str,
+    wchar_bytes: u8,
+) -> Result<(i128, Option<StringPrefix>), String> {
+    let (prefix, content) = split_character_token(text)?;
+    if prefix == StringPrefix::Narrow {
+        return Ok((parse_char_literal(text)?, None));
+    }
+    let unit_size = prefix_unit_size(prefix, wchar_bytes);
+    let units = decode_wide_content(&content, unit_size)?;
+    if units.len() != 1 {
+        return Err("wide character literal must contain exactly one character".into());
+    }
+    Ok((units[0] as i128, Some(prefix)))
 }
 
 pub(super) fn decode_string(text: &str, out: &mut Vec<u8>) -> Result<(), String> {

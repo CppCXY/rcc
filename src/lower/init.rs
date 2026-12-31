@@ -1,11 +1,11 @@
-use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
+use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode, CppSyntaxToken};
 
-use super::support::{cast_const, const_float, const_truth, normalize_int, string_literal_bytes};
+use super::support::{cast_const, const_float, const_truth, normalize_int, string_literal_info};
 use super::{
-    ConstAddress, ConstValue, Lowerer, RelocTarget, Tok, direct_tokens, is_kind, is_trivia,
+    ConstAddress, ConstValue, Lowerer, RelocTarget, Tok, all_tokens, is_kind, is_trivia,
     single_child,
 };
-use crate::ir::types::{TypeId, TypeKind};
+use crate::ir::types::{BitField, TypeId, TypeKind};
 use crate::ir::{
     BinaryOp, ExprId, ExprKind, GlobalInit, GlobalReloc, InitOp, Initializer, UnaryOp,
 };
@@ -17,7 +17,7 @@ enum BraceDesignator {
 }
 
 struct BraceItem {
-    designator: Option<BraceDesignator>,
+    designator: Option<Vec<BraceDesignator>>,
     value: CppSyntaxNode,
 }
 
@@ -49,19 +49,24 @@ impl Lowerer<'_> {
         }
         match self.program.types.kind(ty).clone() {
             TypeKind::Array(element, length) => {
-                if let Some(bytes) = string_literal_bytes(value_node) {
-                    if !matches!(
-                        self.program.types.kind(element),
-                        TypeKind::Char | TypeKind::SChar | TypeKind::UChar
-                    ) {
+                if let Some(info) =
+                    string_literal_info(value_node, self.platform.target().wchar_bytes)
+                {
+                    let info = info.map_err(|message| self.error(value_node, message))?;
+                    let element_size = self
+                        .program
+                        .types
+                        .size_of(element)
+                        .ok_or_else(|| self.error(value_node, "string element has no size"))?;
+                    if !self.program.types.is_integer(element) || element_size != info.unit_size {
                         return Err(
                             self.error(value_node, "string initializer requires a character array")
                         );
                     }
-                    let needed = bytes.len() + 1;
+                    let needed = info.unit_count + 1;
                     let length = match length {
                         Some(length) => {
-                            if bytes.len() > length {
+                            if info.unit_count > length {
                                 return Err(
                                     self.error(value_node, "string initializer is too long")
                                 );
@@ -75,7 +80,10 @@ impl Lowerer<'_> {
                         self.program.types.array_of(element, Some(length)),
                         Initializer {
                             size,
-                            ops: vec![InitOp::Bytes { offset: 0, bytes }],
+                            ops: vec![InitOp::Bytes {
+                                offset: 0,
+                                bytes: info.bytes,
+                            }],
                         },
                     ));
                 }
@@ -189,32 +197,52 @@ impl Lowerer<'_> {
         let items = self.brace_items(node)?;
         if items.len() == 1
             && items[0].designator.is_none()
-            && matches!(
-                self.program.types.kind(element),
-                TypeKind::Char | TypeKind::SChar | TypeKind::UChar
-            )
-            && string_literal_bytes(&items[0].value).is_some()
+            && let Some(info) =
+                string_literal_info(&items[0].value, self.platform.target().wchar_bytes)
         {
-            return self.lower_string_array(&items[0].value, element, declared_length);
+            let info = info.map_err(|message| self.error(&items[0].value, message))?;
+            if self.program.types.is_integer(element) && element_size == info.unit_size {
+                return self.lower_string_array(&items[0].value, element, declared_length);
+            }
         }
         let mut cursor = 0usize;
         let mut needed = 0usize;
-        let mut indexes = Vec::new();
+        let mut ops = Vec::new();
+        let array_type = self.program.types.array_of(element, declared_length);
         for item in &items {
-            match &item.designator {
-                Some(BraceDesignator::Index(index)) => {
-                    cursor = *index;
-                    if *index > 1_000_000_000 {
-                        return Err(self.error(&item.value, "array designator is too large"));
+            let mut target_ty = element;
+            let mut target_offset = cursor
+                .checked_mul(element_size)
+                .ok_or_else(|| self.error(&item.value, "array initializer offset is too large"))?;
+            let mut target_bit_field = None;
+            if let Some(designator) = &item.designator {
+                match designator.first() {
+                    Some(BraceDesignator::Index(index)) => {
+                        cursor = *index;
+                        if *index > 1_000_000_000 {
+                            return Err(self.error(&item.value, "array designator is too large"));
+                        }
+                        target_offset = index.checked_mul(element_size).ok_or_else(|| {
+                            self.error(&item.value, "array initializer offset is too large")
+                        })?;
                     }
+                    Some(BraceDesignator::Field(_)) => {
+                        return Err(self.error(&item.value, "field designator used for an array"));
+                    }
+                    None => {}
                 }
-                Some(BraceDesignator::Field(_)) => {
-                    return Err(self.error(&item.value, "field designator used for an array"));
+                if designator.len() > 1 {
+                    let (ty, offset, bit_field) =
+                        self.resolve_designator(array_type, designator, &item.value)?;
+                    target_ty = ty;
+                    target_offset = offset;
+                    target_bit_field = bit_field;
                 }
-                None => {}
             }
             needed = needed.max(cursor + 1);
-            indexes.push(cursor);
+            let (_, sub) = self.lower_initializer_value(&item.value, target_ty)?;
+            let sub = self.bit_field_initializer_ops(target_bit_field, sub, &item.value)?;
+            append_shifted(&mut ops, sub, target_offset);
             cursor += 1;
         }
         let length = match declared_length {
@@ -229,14 +257,6 @@ impl Lowerer<'_> {
         let size = element_size
             .checked_mul(length)
             .ok_or_else(|| self.error(node, "array is too large"))?;
-        let mut ops = Vec::new();
-        for (item, index) in items.into_iter().zip(indexes) {
-            let (_, sub) = self.lower_initializer_value(&item.value, element)?;
-            let base = index
-                .checked_mul(element_size)
-                .ok_or_else(|| self.error(&item.value, "array initializer offset is too large"))?;
-            append_shifted(&mut ops, sub.ops, base);
-        }
         Ok((
             self.program.types.array_of(element, Some(length)),
             Initializer { size, ops },
@@ -249,23 +269,27 @@ impl Lowerer<'_> {
         element: TypeId,
         declared_length: Option<usize>,
     ) -> Result<(TypeId, Initializer), String> {
-        let bytes = string_literal_bytes(node)
-            .ok_or_else(|| self.error(node, "expected a string literal"))?;
+        let info = string_literal_info(node, self.platform.target().wchar_bytes)
+            .ok_or_else(|| self.error(node, "expected a string literal"))?
+            .map_err(|message| self.error(node, message))?;
         let length = match declared_length {
             Some(length) => {
-                if bytes.len() > length {
+                if info.unit_count > length {
                     return Err(self.error(node, "string initializer is too long"));
                 }
                 length
             }
-            None => bytes.len() + 1,
+            None => info.unit_count + 1,
         };
         let size = length * self.program.types.size_of(element).unwrap_or(1);
         Ok((
             self.program.types.array_of(element, Some(length)),
             Initializer {
                 size,
-                ops: vec![InitOp::Bytes { offset: 0, bytes }],
+                ops: vec![InitOp::Bytes {
+                    offset: 0,
+                    bytes: info.bytes,
+                }],
             },
         ))
     }
@@ -295,44 +319,36 @@ impl Lowerer<'_> {
                 return Err(self.error(node, "union initializer has more than one element"));
             }
             let item = &items[0];
-            let field = match &item.designator {
-                Some(BraceDesignator::Field(name)) => {
-                    self.program.types.field(ty, name).ok_or_else(|| {
-                        self.error(&item.value, format!("record has no member {name}"))
-                    })?
+            let (field_ty, field_offset, bit_field) = match &item.designator {
+                Some(designator) => self.resolve_designator(ty, designator, &item.value)?,
+                None => {
+                    let field = record
+                        .fields
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| self.error(node, "empty union"))?;
+                    (field.ty, field.offset, field.bit_field)
                 }
-                Some(BraceDesignator::Index(_)) => {
-                    return Err(self.error(&item.value, "array designator used for a union"));
-                }
-                None => record
-                    .fields
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| self.error(node, "empty union"))?,
             };
-            let (_, sub) = self.lower_initializer_value(&item.value, field.ty)?;
-            append_shifted(&mut ops, sub.ops, field.offset);
+            let (_, sub) = self.lower_initializer_value(&item.value, field_ty)?;
+            let sub = self.bit_field_initializer_ops(bit_field, sub, &item.value)?;
+            append_shifted(&mut ops, sub, field_offset);
             return Ok((ty, Initializer { size, ops }));
         }
 
         let mut cursor = 0usize;
         for item in &items {
-            let field = match &item.designator {
-                Some(BraceDesignator::Field(name)) => {
-                    let field = self.program.types.field(ty, name).ok_or_else(|| {
-                        self.error(&item.value, format!("record has no member {name}"))
-                    })?;
-                    if let Some(index) = record
-                        .fields
-                        .iter()
-                        .position(|candidate| candidate.name.as_deref() == Some(name.as_str()))
+            let (field_ty, field_offset, bit_field) = match &item.designator {
+                Some(designator) => {
+                    if let Some(BraceDesignator::Field(name)) = designator.first()
+                        && let Some(index) = record
+                            .fields
+                            .iter()
+                            .position(|candidate| candidate.name.as_deref() == Some(name.as_str()))
                     {
                         cursor = index + 1;
                     }
-                    field
-                }
-                Some(BraceDesignator::Index(_)) => {
-                    return Err(self.error(&item.value, "array designator used for a record"));
+                    self.resolve_designator(ty, designator, &item.value)?
                 }
                 None => {
                     while cursor < record.fields.len() && record.fields[cursor].name.is_none() {
@@ -345,66 +361,394 @@ impl Lowerer<'_> {
                     }
                     let field = record.fields[cursor].clone();
                     cursor += 1;
-                    field
+                    (field.ty, field.offset, field.bit_field)
                 }
             };
-            let (_, sub) = self.lower_initializer_value(&item.value, field.ty)?;
-            append_shifted(&mut ops, sub.ops, field.offset);
+            let (_, sub) = self.lower_initializer_value(&item.value, field_ty)?;
+            let sub = self.bit_field_initializer_ops(bit_field, sub, &item.value)?;
+            append_shifted(&mut ops, sub, field_offset);
         }
         Ok((ty, Initializer { size, ops }))
     }
 
+    fn bit_field_initializer_ops(
+        &self,
+        bit_field: Option<BitField>,
+        sub: Initializer,
+        node: &CppSyntaxNode,
+    ) -> Result<Vec<InitOp>, String> {
+        let Some(bit_field) = bit_field else {
+            return Ok(sub.ops);
+        };
+        if bit_field.width == 0 {
+            return Ok(Vec::new());
+        }
+        match sub.ops.as_slice() {
+            [] => Ok(Vec::new()),
+            [
+                InitOp::Store {
+                    offset: 0,
+                    ty,
+                    value,
+                },
+            ] => Ok(vec![InitOp::BitField {
+                offset: 0,
+                ty: *ty,
+                bit_offset: bit_field.offset,
+                bit_width: bit_field.width,
+                value: *value,
+            }]),
+            _ => Err(self.error(node, "invalid bit-field initializer")),
+        }
+    }
+
     fn brace_items(&mut self, node: &CppSyntaxNode) -> Result<Vec<BraceItem>, String> {
         let mut items = Vec::new();
-        for item in node.children() {
-            if is_kind(&item, K::DesignatedInitExpr) {
-                let tokens: Vec<_> = direct_tokens(&item)
-                    .filter(|token| !is_trivia(token))
-                    .collect();
-                let value = item
-                    .children()
-                    .last()
-                    .ok_or_else(|| self.error(&item, "designated initializer has no value"))?;
-                let has_bracket = tokens
-                    .iter()
-                    .any(|token| token.kind() == CppKind::Token(Tok::LeftBracket));
-                let designator = if has_bracket {
-                    let children: Vec<_> = item.children().collect();
-                    if children.len() != 2 {
-                        return Err(self.error(
-                            &item,
-                            "chained or invalid array designators are not supported",
+        let mut elements = node.children_with_tokens();
+        while let Some(element) = elements.next() {
+            if let Some(token) = element.as_token() {
+                if is_trivia(token) {
+                    continue;
+                }
+                match token.kind() {
+                    CppKind::Token(Tok::LeftBrace) | CppKind::Token(Tok::Comma) => continue,
+                    CppKind::Token(Tok::RightBrace) => break,
+                    CppKind::Token(Tok::LeftBracket) => {
+                        let start = u32::from(token.text_range().start()) as usize;
+                        let mut end = u32::from(token.text_range().end()) as usize;
+                        let mut tokens: Vec<CppSyntaxToken> = vec![token.clone()];
+                        let mut square = 1usize;
+                        let mut paren = 0usize;
+                        let mut brace = 0usize;
+                        for next in elements.by_ref() {
+                            if let Some(child) = next.as_node() {
+                                for child_token in all_tokens(child) {
+                                    if !is_trivia(&child_token) {
+                                        tokens.push(child_token);
+                                    }
+                                }
+                                end = end.max(u32::from(child.text_range().end()) as usize);
+                                continue;
+                            }
+                            let Some(child_token) = next.as_token().cloned() else {
+                                continue;
+                            };
+                            if is_trivia(&child_token) {
+                                continue;
+                            }
+                            let kind = child_token.kind();
+                            if (kind == CppKind::Token(Tok::Comma)
+                                || kind == CppKind::Token(Tok::RightBrace))
+                                && square == 0
+                                && paren == 0
+                                && brace == 0
+                            {
+                                break;
+                            }
+                            match kind {
+                                CppKind::Token(Tok::LeftBracket) => square += 1,
+                                CppKind::Token(Tok::RightBracket) => {
+                                    square = square.saturating_sub(1)
+                                }
+                                CppKind::Token(Tok::LeftParen) => paren += 1,
+                                CppKind::Token(Tok::RightParen) => paren = paren.saturating_sub(1),
+                                CppKind::Token(Tok::LeftBrace) => brace += 1,
+                                CppKind::Token(Tok::RightBrace) => brace = brace.saturating_sub(1),
+                                _ => {}
+                            }
+                            end = end.max(u32::from(child_token.text_range().end()) as usize);
+                            tokens.push(child_token);
+                        }
+                        items.push(self.raw_designated_item(start, end, &tokens)?);
+                    }
+                    _ => {
+                        return Err(self.frontend.error(
+                            u32::from(token.text_range().start()) as usize,
+                            "unsupported initializer element",
                         ));
                     }
-                    let index = self.expression(&children[0])?;
-                    let index = self.const_int(index)?;
-                    let index = usize::try_from(index)
-                        .map_err(|_| self.error(&item, "array designator must be non-negative"))?;
-                    BraceDesignator::Index(index)
+                }
+            } else if let Some(item) = element.as_node().cloned() {
+                if is_kind(&item, K::DesignatedInitExpr) {
+                    items.push(self.designated_brace_item(&item)?);
                 } else {
-                    let identifiers: Vec<_> = tokens
-                        .iter()
-                        .filter(|token| token.kind() == CppKind::Token(Tok::Identifier))
-                        .collect();
-                    if identifiers.len() != 1 {
-                        return Err(
-                            self.error(&item, "chained field designators are not supported")
-                        );
-                    }
-                    BraceDesignator::Field(identifiers[0].text().to_string())
-                };
-                items.push(BraceItem {
-                    designator: Some(designator),
-                    value,
-                });
-            } else {
-                items.push(BraceItem {
-                    designator: None,
-                    value: item,
-                });
+                    items.push(BraceItem {
+                        designator: None,
+                        value: item,
+                    });
+                }
             }
         }
         Ok(items)
+    }
+
+    fn designated_brace_item(&mut self, item: &CppSyntaxNode) -> Result<BraceItem, String> {
+        let value = item
+            .children()
+            .last()
+            .ok_or_else(|| self.error(item, "designated initializer has no value"))?;
+        let mut designator = Vec::new();
+        let mut in_index = false;
+        let mut expect_field = false;
+        for element in item.children_with_tokens() {
+            if let Some(token) = element.as_token() {
+                if is_trivia(token) {
+                    continue;
+                }
+                match token.kind() {
+                    CppKind::Token(Tok::Dot) => {
+                        expect_field = true;
+                        in_index = false;
+                    }
+                    CppKind::Token(Tok::LeftBracket) => {
+                        in_index = true;
+                        expect_field = false;
+                    }
+                    CppKind::Token(Tok::RightBracket) => in_index = false,
+                    CppKind::Token(Tok::Assign) => break,
+                    CppKind::Token(Tok::Identifier) if expect_field => {
+                        designator.push(BraceDesignator::Field(token.text().to_string()));
+                        expect_field = false;
+                    }
+                    _ => {}
+                }
+            } else if let Some(child) = element.as_node()
+                && in_index
+            {
+                let index = self.expression(child)?;
+                let index = self.const_int(index)?;
+                let index = usize::try_from(index)
+                    .map_err(|_| self.error(child, "array designator must be non-negative"))?;
+                designator.push(BraceDesignator::Index(index));
+                in_index = false;
+            }
+        }
+        if designator.is_empty() {
+            return Err(self.error(item, "designated initializer has no designator"));
+        }
+        Ok(BraceItem {
+            designator: Some(designator),
+            value,
+        })
+    }
+
+    fn resolve_designator(
+        &mut self,
+        root: TypeId,
+        designator: &[BraceDesignator],
+        node: &CppSyntaxNode,
+    ) -> Result<(TypeId, usize, Option<BitField>), String> {
+        let mut current = root;
+        let mut offset = 0usize;
+        for (position, segment) in designator.iter().enumerate() {
+            let last = position + 1 == designator.len();
+            match segment {
+                BraceDesignator::Field(name) => {
+                    if !self.program.types.is_record(current) {
+                        return Err(self.error(
+                            node,
+                            format!(
+                                "field designator {name} used for non-record type {}",
+                                self.program.types.type_name(current)
+                            ),
+                        ));
+                    }
+                    let field =
+                        self.program.types.field(current, name).ok_or_else(|| {
+                            self.error(node, format!("record has no member {name}"))
+                        })?;
+                    if field.bit_field.is_some() && !last {
+                        return Err(
+                            self.error(node, "bit-field cannot have a designated subobject")
+                        );
+                    }
+                    offset = offset
+                        .checked_add(field.offset)
+                        .ok_or_else(|| self.error(node, "designator offset is too large"))?;
+                    current = field.ty;
+                    if last {
+                        return Ok((current, offset, field.bit_field));
+                    }
+                }
+                BraceDesignator::Index(index) => {
+                    let TypeKind::Array(element, length) = self.program.types.kind(current).clone()
+                    else {
+                        return Err(self.error(
+                            node,
+                            format!(
+                                "array designator used for non-array type {}",
+                                self.program.types.type_name(current)
+                            ),
+                        ));
+                    };
+                    if let Some(length) = length
+                        && *index >= length
+                    {
+                        return Err(self.error(node, "array designator is out of bounds"));
+                    }
+                    let element_size =
+                        self.program.types.size_of(element).ok_or_else(|| {
+                            self.error(node, "array element has an incomplete type")
+                        })?;
+                    offset =
+                        offset
+                            .checked_add(index.checked_mul(element_size).ok_or_else(|| {
+                                self.error(node, "designator offset is too large")
+                            })?)
+                            .ok_or_else(|| self.error(node, "designator offset is too large"))?;
+                    current = element;
+                    if last {
+                        return Ok((current, offset, None));
+                    }
+                }
+            }
+        }
+        Ok((current, offset, None))
+    }
+
+    fn raw_designated_item(
+        &mut self,
+        start: usize,
+        end: usize,
+        tokens: &[CppSyntaxToken],
+    ) -> Result<BraceItem, String> {
+        let _ = end;
+        let mut square = 0usize;
+        let mut paren = 0usize;
+        let mut brace = 0usize;
+        let mut assign = None;
+        for (index, token) in tokens.iter().enumerate() {
+            match token.kind() {
+                CppKind::Token(Tok::LeftBracket) => square += 1,
+                CppKind::Token(Tok::RightBracket) => square = square.saturating_sub(1),
+                CppKind::Token(Tok::LeftParen) => paren += 1,
+                CppKind::Token(Tok::RightParen) => paren = paren.saturating_sub(1),
+                CppKind::Token(Tok::LeftBrace) => brace += 1,
+                CppKind::Token(Tok::RightBrace) => brace = brace.saturating_sub(1),
+                CppKind::Token(Tok::Assign) if square == 0 && paren == 0 && brace == 0 => {
+                    assign = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let assign = assign.ok_or_else(|| {
+            self.frontend
+                .error(start, "designated initializer has no assignment")
+        })?;
+        let designator_tokens = &tokens[..assign];
+        let value_tokens = &tokens[assign + 1..];
+        if value_tokens.is_empty() {
+            return Err(self
+                .frontend
+                .error(start, "designated initializer has no value"));
+        }
+        let text = self.frontend.text.as_bytes();
+        let mut segments = Vec::new();
+        let mut index = 0;
+        while index < designator_tokens.len() {
+            let token = &designator_tokens[index];
+            match token.kind() {
+                CppKind::Token(Tok::Dot) => {
+                    let segment_start = u32::from(token.text_range().start()) as usize;
+                    index += 1;
+                    let name = designator_tokens.get(index).ok_or_else(|| {
+                        self.frontend
+                            .error(start, "field designator has no member name")
+                    })?;
+                    if name.kind() != CppKind::Token(Tok::Identifier) {
+                        return Err(self
+                            .frontend
+                            .error(start, "field designator has no member name"));
+                    }
+                    let segment_end = u32::from(name.text_range().end()) as usize;
+                    segments.push(
+                        String::from_utf8(text[segment_start..segment_end].to_vec())
+                            .map_err(|_| "invalid designator text".to_string())?,
+                    );
+                    index += 1;
+                }
+                CppKind::Token(Tok::LeftBracket) => {
+                    let segment_start = u32::from(token.text_range().start()) as usize;
+                    let mut depth = 1usize;
+                    index += 1;
+                    let mut segment_end = None;
+                    while index < designator_tokens.len() {
+                        let current = &designator_tokens[index];
+                        match current.kind() {
+                            CppKind::Token(Tok::LeftBracket) => depth += 1,
+                            CppKind::Token(Tok::RightBracket) => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    segment_end =
+                                        Some(u32::from(current.text_range().end()) as usize);
+                                    index += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                    let segment_end = segment_end
+                        .ok_or_else(|| self.frontend.error(start, "unbalanced array designator"))?;
+                    segments.push(
+                        String::from_utf8(text[segment_start..segment_end].to_vec())
+                            .map_err(|_| "invalid designator text".to_string())?,
+                    );
+                }
+                _ => {
+                    return Err(self.frontend.error(start, "invalid designator sequence"));
+                }
+            }
+        }
+        if segments.is_empty() {
+            return Err(self
+                .frontend
+                .error(start, "designated initializer has no designator"));
+        }
+        let value_start = u32::from(value_tokens[0].text_range().start()) as usize;
+        let value_end = u32::from(
+            value_tokens
+                .last()
+                .expect("value tokens are not empty")
+                .text_range()
+                .end(),
+        ) as usize;
+        let mut prefix = String::from("int x={");
+        for (position, segment) in segments.iter().enumerate() {
+            if position > 0 {
+                prefix.push_str("={");
+            }
+            prefix.push_str(segment);
+        }
+        prefix.push('=');
+        let suffix = format!("{};", "}".repeat(segments.len()));
+        let prefix_start = value_start.checked_sub(prefix.len()).ok_or_else(|| {
+            self.frontend.error(
+                start,
+                "chained initializer is too close to the start of the file",
+            )
+        })?;
+        let total = value_end + suffix.len();
+        let mut synthetic = vec![b' '; total];
+        synthetic[prefix_start..value_start].copy_from_slice(prefix.as_bytes());
+        synthetic[value_start..value_end].copy_from_slice(&text[value_start..value_end]);
+        synthetic[value_end..total].copy_from_slice(suffix.as_bytes());
+        let synthetic = String::from_utf8(synthetic)
+            .map_err(|_| "invalid source encoding in chained initializer".to_string())?;
+        let tree = self.frontend.parse_synthetic(&synthetic);
+        if let Some(error) = tree.get_errors().first() {
+            return Err(self.frontend.error(
+                start,
+                format!("invalid chained designated initializer: {}", error.message),
+            ));
+        }
+        let found = find_designated_initializer(tree.get_red_root().clone()).ok_or_else(|| {
+            self.frontend
+                .error(start, "chained designated initializer was lost")
+        })?;
+        self.designated_brace_item(&found)
     }
 
     pub(super) fn global_initializer(&self, init: &Initializer) -> Result<GlobalInit, String> {
@@ -435,9 +779,82 @@ impl Lowerer<'_> {
                         .frontend
                         .error(at, "initializer for a static object is not constant"));
                 }
+                InitOp::BitField {
+                    offset,
+                    ty,
+                    bit_offset,
+                    bit_width,
+                    value,
+                } => {
+                    let constant = self.const_eval(*value)?;
+                    let at = self.program.expr(*value).offset;
+                    self.write_bit_field_constant(
+                        &mut bytes,
+                        *offset,
+                        *ty,
+                        *bit_offset,
+                        *bit_width,
+                        &constant,
+                        at,
+                    )?;
+                }
             }
         }
         Ok(GlobalInit { bytes, relocations })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_bit_field_constant(
+        &self,
+        bytes: &mut [u8],
+        offset: usize,
+        ty: TypeId,
+        bit_offset: u32,
+        bit_width: u32,
+        value: &ConstValue,
+        at: usize,
+    ) -> Result<(), String> {
+        let size = self
+            .program
+            .types
+            .size_of(ty)
+            .ok_or_else(|| self.frontend.error(at, "bit-field has an incomplete type"))?;
+        let end = offset.checked_add(size).ok_or_else(|| {
+            self.frontend
+                .error(at, "bit-field initializer offset overflow")
+        })?;
+        if end > bytes.len() || size > 8 {
+            return Err(self
+                .frontend
+                .error(at, "bit-field initializer is out of bounds"));
+        }
+        let mut storage = [0u8; 8];
+        storage[..size].copy_from_slice(&bytes[offset..end]);
+        let mut raw = u64::from_le_bytes(storage) as u128;
+        let width_mask = if bit_width >= 64 {
+            (1u128 << 64) - 1
+        } else {
+            (1u128 << bit_width) - 1
+        };
+        let field_bits = match value {
+            ConstValue::Int(value) => (*value as u128) & width_mask,
+            ConstValue::Float(_) => {
+                return Err(self
+                    .frontend
+                    .error(at, "floating constant cannot initialize a bit-field"));
+            }
+            ConstValue::Address(_) => {
+                return Err(self
+                    .frontend
+                    .error(at, "address cannot initialize a bit-field"));
+            }
+        };
+        let shifted_mask = width_mask
+            .checked_shl(bit_offset)
+            .ok_or_else(|| self.frontend.error(at, "bit-field initializer is too wide"))?;
+        raw = (raw & !shifted_mask) | (field_bits << bit_offset);
+        bytes[offset..end].copy_from_slice(&raw.to_le_bytes()[..size]);
+        Ok(())
     }
 
     fn write_constant(
@@ -696,7 +1113,14 @@ impl Lowerer<'_> {
                 target: RelocTarget::String(bytes.clone()),
                 addend: 0,
             }),
-            ExprKind::Member { base, offset } => {
+            ExprKind::Member {
+                base,
+                offset,
+                bit_field,
+            } => {
+                if bit_field.is_some() {
+                    return Err("cannot take the address of a bit-field".into());
+                }
                 let mut address = self.const_lvalue_addr(*base)?;
                 address.addend = address
                     .addend
@@ -963,6 +1387,31 @@ fn append_shifted(ops: &mut Vec<InitOp>, shifted: Vec<InitOp>, base: usize) {
                 offset: offset + base,
                 bytes,
             },
+            InitOp::BitField {
+                offset,
+                ty,
+                bit_offset,
+                bit_width,
+                value,
+            } => InitOp::BitField {
+                offset: offset + base,
+                ty,
+                bit_offset,
+                bit_width,
+                value,
+            },
         });
     }
+}
+
+fn find_designated_initializer(node: CppSyntaxNode) -> Option<CppSyntaxNode> {
+    if is_kind(&node, K::DesignatedInitExpr) {
+        return Some(node);
+    }
+    for child in node.children() {
+        if let Some(found) = find_designated_initializer(child) {
+            return Some(found);
+        }
+    }
+    None
 }

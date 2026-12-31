@@ -137,13 +137,22 @@ impl Emitter<'_, '_> {
             .locals
             .get(local)
             .ok_or_else(|| "missing local variable".to_string())?;
-        let size = self.program.types.size_of(data.ty).ok_or_else(|| {
-            self.frontend.error(
-                data.offset,
-                format!("local {} has an incomplete type", data.name),
-            )
-        })?;
-        let align = self.program.types.align_of(data.ty).clamp(1, 16);
+        let size = if data.vla.is_some() {
+            self.ptr_ty().bytes() as usize
+        } else {
+            self.program.types.size_of(data.ty).ok_or_else(|| {
+                self.frontend.error(
+                    data.offset,
+                    format!("local {} has an incomplete type", data.name),
+                )
+            })?
+        };
+        let natural_align = if data.vla.is_some() {
+            self.ptr_ty().bytes() as usize
+        } else {
+            self.program.types.align_of(data.ty)
+        };
+        let align = natural_align.max(data.align.unwrap_or(0)).clamp(1, 16);
         let size = u32::try_from(size.max(1)).map_err(|_| "local variable is too large")?;
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -181,7 +190,12 @@ impl Emitter<'_, '_> {
             LocalStorage::Stack => {
                 let slot = self.slot_for(local)?;
                 let ptr = self.ptr_ty();
-                Ok(self.builder.ins().stack_addr(ptr, slot, 0))
+                let address = self.builder.ins().stack_addr(ptr, slot, 0);
+                if self.program.locals[local].vla.is_some() {
+                    Ok(self.builder.ins().load(ptr, self.mem_flags, address, 0))
+                } else {
+                    Ok(address)
+                }
             }
         }
     }
@@ -229,6 +243,10 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         for &local in locals {
+            if self.program.locals[local].vla.is_some() {
+                self.release_vla_local(local)?;
+                continue;
+            }
             let Some(variable) = self.variables.get(&local).copied() else {
                 continue;
             };
@@ -236,6 +254,37 @@ impl Emitter<'_, '_> {
             let ir_ty = self.ir_type(ty)?;
             let zero = self.zero_value(ir_ty);
             self.define_variable(variable, ty, zero)?;
+        }
+        Ok(())
+    }
+
+    fn release_vla_local(&mut self, local: LocalId) -> Result<(), String> {
+        let Some(vla) = self.program.locals[local].vla.clone() else {
+            return Ok(());
+        };
+        self.eval(vla.free_call)?;
+        let slot = self.slot_for(local)?;
+        let pointer_ty = self.ptr_ty();
+        let address = self.builder.ins().stack_addr(pointer_ty, slot, 0);
+        let zero = self.builder.ins().iconst(pointer_ty, 0);
+        self.builder.ins().store(self.mem_flags, zero, address, 0);
+        Ok(())
+    }
+
+    pub(super) fn release_all_vla_locals(&mut self) -> Result<(), String> {
+        if self.terminated {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let locals = self
+            .scoped_locals
+            .iter()
+            .filter(|scoped| self.program.locals[scoped.local].vla.is_some())
+            .map(|scoped| scoped.local)
+            .filter(|local| seen.insert(*local))
+            .collect::<Vec<_>>();
+        for local in locals {
+            self.release_vla_local(local)?;
         }
         Ok(())
     }
@@ -356,7 +405,11 @@ impl Emitter<'_, '_> {
             .ok_or_else(|| "missing global symbol".to_string())?;
         let reference = self.module.declare_data_in_func(data_id, self.builder.func);
         let ptr = self.ptr_ty();
-        Ok(self.builder.ins().symbol_value(ptr, reference))
+        if self.program.globals[global].is_thread_local {
+            Ok(self.builder.ins().tls_value(ptr, reference))
+        } else {
+            Ok(self.builder.ins().symbol_value(ptr, reference))
+        }
     }
 
     pub(super) fn function_addr(&mut self, function: FunctionId) -> Result<Value, String> {

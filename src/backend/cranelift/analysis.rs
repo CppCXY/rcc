@@ -36,6 +36,7 @@ pub(super) fn label_table_dispatch(
 fn local_can_be_promoted(types: &crate::ir::types::TypeTable, local: &hir::Local) -> bool {
     local.storage == LocalStorage::Stack
         && !types.qualifiers(local.ty).is_volatile
+        && !types.qualifiers(local.ty).is_atomic
         && (types.is_integer(local.ty)
             || types.is_pointer(local.ty)
             || matches!(types.kind(local.ty), TypeKind::Float | TypeKind::Double))
@@ -147,7 +148,8 @@ pub(super) fn analyze_function(
                                 for op in &initializer.ops {
                                     match op {
                                         InitOp::Store { value, .. }
-                                        | InitOp::Copy { value, .. } => {
+                                        | InitOp::Copy { value, .. }
+                                        | InitOp::BitField { value, .. } => {
                                             tasks.push(Task::Expression(*value));
                                         }
                                         InitOp::Bytes { .. } => {}
@@ -237,7 +239,9 @@ pub(super) fn analyze_function(
                     hir::ExprKind::Decay(inner) | hir::ExprKind::AddressOf(inner) => {
                         tasks.push(Task::Address(*inner));
                     }
-                    hir::ExprKind::Deref(inner) | hir::ExprKind::Cast(inner) => {
+                    hir::ExprKind::Deref(inner)
+                    | hir::ExprKind::Cast(inner)
+                    | hir::ExprKind::Rvalue(inner) => {
                         tasks.push(Task::Expression(*inner));
                     }
                     hir::ExprKind::Member { base, .. } => {

@@ -33,6 +33,33 @@ fn success(output: &Output) {
     );
 }
 
+fn compile_and_run_source(source: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("program.c");
+    let executable = dir.path().join("program.exe");
+    std::fs::write(&input, source).unwrap();
+    success(&compile(&input, &executable, false));
+    Command::new(executable).output().unwrap()
+}
+
+fn assert_compile_failure(source: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("program.c");
+    let executable = dir.path().join("program.exe");
+    std::fs::write(&input, source).unwrap();
+    let result = compile(&input, &executable, false);
+    assert!(
+        !result.status.success(),
+        "unexpected success for {source:?}"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(expected),
+        "expected {expected:?}, got {stderr:?}"
+    );
+    assert!(!executable.exists());
+}
+
 #[test]
 fn compiles_and_runs_real_stdio_hello_world() {
     let dir = tempfile::tempdir().unwrap();
@@ -144,18 +171,6 @@ fn reports_frontend_and_codegen_failures() {
         (
             "int main(void) { const int value = 1; value = 2; return value; }\n",
             "read-only location",
-        ),
-        (
-            "_Atomic(int) counter;\nint main(void) { return 0; }\n",
-            "_Atomic is not supported",
-        ),
-        (
-            "_Atomic int counter;\nint main(void) { return 0; }\n",
-            "_Atomic is not supported",
-        ),
-        (
-            "int main(void) { int value = 0; int * _Atomic pointer = &value; return 0; }\n",
-            "_Atomic is not supported",
         ),
         ("int main(void) { return 0;\n", "expected"),
     ] {
@@ -1814,4 +1829,570 @@ int main(void) {
     success(&compile_optimized(&input, &executable));
     let run = Command::new(executable).output().unwrap();
     assert_eq!(run.status.code(), Some(0));
+}
+#[test]
+fn supports_bit_fields_across_layout_initializers_and_mutations() {
+    let run = compile_and_run_source(
+        r#"struct Bits {
+    unsigned a : 3;
+    int b : 5;
+    unsigned c : 8;
+    int d;
+    unsigned char e : 4;
+    unsigned char f : 4;
+};
+
+union Packed {
+    unsigned nibble : 4;
+    unsigned byte : 8;
+};
+
+static struct Bits global = { .a = 5, .b = -7, .c = 200, .d = 42 };
+
+int main(void) {
+    struct Bits value = { .a = 5, .b = -9, .c = 200, .d = -3 };
+    if (sizeof(value) != 12)
+        return 1;
+    if (value.a != 5 || value.b != -9 || value.c != 200 || value.d != -3)
+        return 2;
+    if (global.a != 5 || global.b != -7 || global.c != 200 || global.d != 42)
+        return 3;
+    value.a = 10;
+    value.b = 15;
+    value.a++;
+    value.c += 100;
+    int previous = --value.b;
+    if (value.a != 3 || value.b != 14 || value.c != 44 || previous != 14)
+        return 4;
+    union Packed packed = { .nibble = 15 };
+    if (packed.nibble != 15 || packed.byte != 15)
+        return 5;
+    packed.byte = 0xab;
+    if (packed.nibble != 11 || packed.byte != 0xab)
+        return 6;
+    static struct Bits local = { .a = 1, .b = -1, .c = 7, .d = 9 };
+    if (local.a != 1 || local.b != -1 || local.c != 7 || local.d != 9)
+        return 7;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_variable_length_arrays_and_runtime_sizeof() {
+    let run = compile_and_run_source(
+        r#"static int sum_vla(int n) {
+    int values[n];
+    for (int i = 0; i < n; i++)
+        values[i] = i + 1;
+    int total = 0;
+    for (int i = 0; i < n; i++)
+        total += values[i];
+    if (sizeof(values) != (unsigned long long)n * sizeof(int))
+        return -1;
+    return total + (int)sizeof(values);
+}
+
+static int grid(int rows, int columns) {
+    int values[rows][columns];
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < columns; j++)
+            values[i][j] = i * 10 + j;
+    int total = 0;
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < columns; j++)
+            total += values[i][j];
+    if (sizeof(values) != (unsigned long long)rows * columns * sizeof(int))
+        return -1;
+    values[2][1] = 99;
+    return total + values[2][1] + (int)sizeof(values);
+}
+
+static int loop_vla(int limit) {
+    int total = 0;
+    for (int i = 1; i <= limit; i++) {
+        int values[i];
+        for (int j = 0; j < i; j++)
+            values[j] = j + 1;
+        total += values[i - 1];
+        if (i == 3)
+            break;
+    }
+    for (int i = 1; i <= limit; i++) {
+        int values[i];
+        values[0] = i;
+        if (i == 2)
+            continue;
+        total += values[0];
+    }
+    return total;
+}
+
+static int parameter_vla(int n, int values[n]) {
+    int total = 0;
+    for (int i = 0; i < n; i++)
+        total += values[i];
+    return total + (int)sizeof(values);
+}
+
+static int fixed[4] = { 1, 2, 3, 4 };
+
+int main(void) {
+    int count = 5;
+    if (sum_vla(count) != 35)
+        return 1;
+    if (grid(3, 4) != 285)
+        return 2;
+    if (loop_vla(4) != 14)
+        return 3;
+    if (parameter_vla(4, fixed) != 18)
+        return 4;
+    int initial[3] = { 7, 8, 9 };
+    int values[count];
+    for (int i = 0; i < count; i++)
+        values[i] = initial[i % 3] + i;
+    if (values[0] != 7 || values[1] != 9 || values[2] != 11 || values[4] != 12)
+        return 5;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_generic_selection_without_evaluating_unselected_operands() {
+    let run = compile_and_run_source(
+        r#"static int side_effects;
+
+static int bump(void) {
+    side_effects++;
+    return 7;
+}
+
+#define KIND(value) _Generic((value), int: 1, const int: 2, double: 3, \
+                             char *: 4, default: 5)
+
+int main(void) {
+    int integer = 3;
+    const int constant = 4;
+    double real = 2.5;
+    char *text = "text";
+    if (KIND(integer) != 1 || KIND(constant) != 1 || KIND(real) != 3 ||
+        KIND(text) != 4 || KIND(1.0f) != 5)
+        return 1;
+    int selected = _Generic(integer, double: 100, int: 41, default: 9);
+    int value = _Generic(integer, int: 7, double: bump());
+    int controlled = _Generic(bump(), int: 5, default: 6);
+    if (selected != 41 || value != 7 || controlled != 5)
+        return 2;
+    if (side_effects != 0)
+        return 3;
+    if (sizeof(_Generic(integer, int: integer, double: real)) != sizeof(int))
+        return 4;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_wide_and_unicode_strings_and_character_literals() {
+    let run = compile_and_run_source(
+        r#"#include <stddef.h>
+
+int main(void) {
+    wchar_t wide[] = L"ab\u00e9";
+    unsigned short utf16[] = u"hi\U0001F600";
+    unsigned int utf32[] = U"h\u00e9";
+    char utf8[] = u8"\u00e9";
+    wchar_t *pointer = L"xyz";
+    wchar_t *joined = L"a" L"b";
+    wchar_t wc = L'\u00e9';
+    unsigned int uc = U'\U0001F600';
+    unsigned short u16 = u'Z';
+    unsigned char u8 = u8'a';
+    if (sizeof(wide) / sizeof(wide[0]) != 4 || wide[2] != 233 || wide[3] != 0)
+        return 1;
+    if (sizeof(utf16) / sizeof(utf16[0]) != 5 || utf16[2] != 0xd83d ||
+        utf16[3] != 0xde00)
+        return 2;
+    if (sizeof(utf32) / sizeof(utf32[0]) != 3 || utf32[1] != 233)
+        return 3;
+    if (sizeof(utf8) != 3 || (unsigned char)utf8[0] != 0xc3 ||
+        (unsigned char)utf8[1] != 0xa9)
+        return 4;
+    if (pointer[2] != 'z' || joined[1] != 'b' || sizeof(L"ab") != 6)
+        return 5;
+    if (wc != 233 || uc != 0x1f600 || u16 != 'Z' || u8 != 'a')
+        return 6;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_chained_designated_initializers() {
+    let run = compile_and_run_source(
+        r#"struct Item {
+    int x;
+    int y;
+};
+
+struct Holder {
+    struct Item items[2];
+    int matrix[2][2];
+};
+
+static struct Holder holder = {
+    .items[1].x = 3,
+    .items[0].y = 4,
+    .matrix[0][1] = 5,
+    .matrix[1][0] = 6
+};
+static int matrix[2][2] = { [0][1] = 7, [1][0] = 8 };
+static int cube[2][2][2] = { [0][1][1] = 9, [1][0][0] = 10 };
+static struct Item items[2] = { [1].y = 11 };
+
+int main(void) {
+    struct Holder local = { .items[0].x = 1, .items[1].y = 2, .matrix[1][1] = 12 };
+    if (holder.items[1].x != 3 || holder.items[0].y != 4 ||
+        holder.matrix[0][1] != 5 || holder.matrix[1][0] != 6)
+        return 1;
+    if (matrix[0][1] != 7 || matrix[1][0] != 8 || cube[0][1][1] != 9 ||
+        cube[1][0][0] != 10 || items[1].y != 11)
+        return 2;
+    if (local.items[0].x != 1 || local.items[1].y != 2 ||
+        local.matrix[1][1] != 12 || local.items[0].y != 0)
+        return 3;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_function_definitions_returning_function_pointers() {
+    let run = compile_and_run_source(
+        r#"static double add(double left, double right) {
+    return left + right;
+}
+
+static int twice(int value) {
+    return value * 2;
+}
+
+static double (*choose(int which))(double, double) {
+    if (which)
+        return add;
+    return 0;
+}
+
+static int (*pick(int which))(int) {
+    if (which == 1)
+        return twice;
+    return 0;
+}
+
+static int (*none(void))(int) {
+    return twice;
+}
+
+int main(void) {
+    double (*add_pointer)(double, double) = choose(1);
+    int (*twice_pointer)(int) = pick(1);
+    int (*direct)(int) = none();
+    if (add_pointer(1.5, 2.5) != 4.0 || twice_pointer(21) != 42 || direct(5) != 10)
+        return 1;
+    if (choose(0) != 0 || pick(0) != 0)
+        return 2;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_complex_va_arg_type_declarators_and_expressions() {
+    let run = compile_and_run_source(
+        r#"typedef __builtin_va_list va_list;
+
+struct Pair {
+    int first;
+    int second;
+};
+
+static int increment(int value) {
+    return value + 1;
+}
+
+static int collect(int count, ...) {
+    va_list list;
+    __builtin_va_start(list, count);
+    int (*function)(int) = __builtin_va_arg(list, int (*)(int));
+    int *pointer = __builtin_va_arg(list, int *);
+    int (*array_pointer)[3] = __builtin_va_arg(list, int (*)[3]);
+    struct Pair pair = __builtin_va_arg(list, struct Pair);
+    int copy = pointer[0];
+    __builtin_va_end(list);
+    return function(*pointer) + (*array_pointer)[1] + pair.first + pair.second + copy;
+}
+
+static int from_pointer(int count, ...) {
+    va_list list;
+    __builtin_va_start(list, count);
+    va_list *pointer = &list;
+    int value = __builtin_va_arg(*pointer, int);
+    __builtin_va_end(list);
+    return value;
+}
+
+int main(void) {
+    int value = 10;
+    int array[3] = { 1, 2, 3 };
+    struct Pair pair = { 4, 5 };
+    if (collect(4, increment, &value, &array, pair) != 32)
+        return 1;
+    if (from_pointer(1, 33) != 33)
+        return 2;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn supports_atomic_objects_and_thread_local_storage() {
+    let run = compile_and_run_source(
+        r#"typedef unsigned long DWORD;
+typedef void *HANDLE;
+typedef void *LPVOID;
+typedef DWORD (__stdcall *LPTHREAD_START_ROUTINE)(LPVOID);
+
+__declspec(dllimport) HANDLE __stdcall CreateThread(
+    void *, unsigned long long, LPTHREAD_START_ROUTINE, LPVOID, DWORD, DWORD *);
+__declspec(dllimport) DWORD __stdcall WaitForSingleObject(HANDLE, DWORD);
+__declspec(dllimport) int __stdcall CloseHandle(HANDLE);
+
+struct Box {
+    _Atomic int value;
+};
+
+static _Thread_local int thread_value = 5;
+static _Atomic long atomic_counter;
+static _Atomic unsigned long thread_result;
+
+static DWORD __stdcall worker(LPVOID argument) {
+    (void)argument;
+    int before = thread_value;
+    thread_value = 42;
+    for (int i = 0; i < 200000; i++)
+        atomic_counter++;
+    thread_result = (unsigned long)before * 1000 + (unsigned long)thread_value;
+    return 0;
+}
+
+int main(void) {
+    _Atomic int value = 1;
+    value = 2;
+    value += 3;
+    value++;
+    ++value;
+    value ^= 1;
+    if (value != 6)
+        return 1;
+    _Atomic double real = 2.5;
+    real = 3.5;
+    if (real != 3.5)
+        return 2;
+    int values[3] = { 10, 11, 12 };
+    int * _Atomic pointer = values;
+    pointer++;
+    pointer += 1;
+    if (pointer[0] != 12)
+        return 3;
+    struct Box box = { .value = 4 };
+    box.value += 2;
+    box.value++;
+    if (box.value != 7)
+        return 4;
+    static _Thread_local int block_value = 5;
+    block_value += 1;
+    if (block_value != 6 || thread_value != 5)
+        return 5;
+    thread_value = 1;
+    HANDLE thread = CreateThread(0, 0, worker, 0, 0, 0);
+    if (thread == 0)
+        return 6;
+    if (WaitForSingleObject(thread, 0xffffffffUL) != 0)
+        return 7;
+    CloseHandle(thread);
+    if (thread_value != 1 || atomic_counter != 200000 || thread_result != 5042)
+        return 8;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn applies_alignas_to_globals_locals_and_record_fields() {
+    let run = compile_and_run_source(
+        r#"#include <stddef.h>
+
+_Alignas(16) int global_value = 3;
+_Alignas(int) int global_typed = 4;
+_Alignas(0) int global_zero = 5;
+
+struct Aligned {
+    _Alignas(16) int first;
+    int second;
+};
+
+struct Aligned global_struct;
+
+int main(void) {
+    _Alignas(16) int local_value = 6;
+    _Alignas(16) struct Aligned local_struct = { 1, 2 };
+    if ((size_t)&global_value % 16 != 0 || (size_t)&local_value % 16 != 0 ||
+        (size_t)&local_struct.first % 16 != 0 ||
+        (size_t)&global_struct.first % 16 != 0)
+        return 1;
+    if (sizeof(struct Aligned) != 16 ||
+        __builtin_offsetof(struct Aligned, second) != 4)
+        return 2;
+    if (global_value != 3 || global_typed != 4 || global_zero != 5 ||
+        local_value != 6 || local_struct.first != 1 || local_struct.second != 2)
+        return 3;
+    return 0;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
+fn rejects_invalid_uses_of_the_added_syntax() {
+    for (source, expected) in [
+        (
+            "struct S { int a : 33; }; int main(void) { return 0; }\n",
+            "bit-field width exceeds its type",
+        ),
+        (
+            "struct S { int a : 0; }; int main(void) { return 0; }\n",
+            "named bit-field cannot have zero width",
+        ),
+        (
+            "struct S { float a : 2; }; int main(void) { return 0; }\n",
+            "bit-field has a non-integer type",
+        ),
+        (
+            "struct S { int a : 3; }; int main(void) { struct S s; return &s.a != 0; }\n",
+            "cannot take the address of a bit-field",
+        ),
+        (
+            "struct S { int a : 3; }; int main(void) { struct S s; return (int)sizeof(s.a); }\n",
+            "sizeof/alignof cannot be applied to a bit-field",
+        ),
+        (
+            "int main(void) { int n = 3; static int values[n]; return values[0]; }\n",
+            "variable length array cannot have static storage",
+        ),
+        (
+            "int main(void) { int n = 3; int values[n] = { 0 }; return 0; }\n",
+            "variable length array cannot be initialized",
+        ),
+        (
+            "int main(void) { int n = 3; int m = 4; int values[n][m]; return values[0]; }\n",
+            "variable length array subscripts must cover all dimensions",
+        ),
+        (
+            "int main(void) { int n = 3; int values[n]; return &values != 0; }\n",
+            "cannot take the address of a variable length array",
+        ),
+        (
+            "int main(void) { int x = 1; return _Generic(x, double: 1); }\n",
+            "no compatible association or default",
+        ),
+        (
+            "int main(void) { int x = 1; return _Generic(x, default: 1, default: 2); }\n",
+            "duplicate default generic association",
+        ),
+        (
+            "int main(void) { int x = 1; return _Generic(x, int: 1, int: 2); }\n",
+            "duplicate compatible generic association",
+        ),
+        (
+            "int main(void) { int x = 1; int *pointer = &_Generic(x, int: 1); return *pointer; }\n",
+            "cannot take the address of an rvalue",
+        ),
+        (
+            "int main(void) { char *text = L\"a\" u\"b\"; return 0; }\n",
+            "adjacent string literals use different encodings",
+        ),
+        (
+            "int main(void) { return (int)L'ab'; }\n",
+            "wide character literal must contain exactly one character",
+        ),
+        (
+            "struct S { int x; }; _Atomic struct S value; int main(void) { return 0; }\n",
+            "_Atomic is only supported for scalar types",
+        ),
+        (
+            "_Atomic int value; int main(void) { value *= 2; return value; }\n",
+            "atomic compound assignment supports +, -, &, |, and ^",
+        ),
+        (
+            "int main(void) { _Atomic double value = 1.0; value += 1.0; return 0; }\n",
+            "atomic compound assignment is only supported for integer and pointer types",
+        ),
+        (
+            "int main(void) { _Atomic _Bool value = 0; value++; return value; }\n",
+            "atomic increment of this type is not supported",
+        ),
+        (
+            "int main(void) { _Thread_local int value = 1; return value; }\n",
+            "block-scope thread-local variable must be static or extern",
+        ),
+        (
+            "void collect(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); \
+             __builtin_va_arg(ap, int(int)); }\nint main(void) { return 0; }\n",
+            "__builtin_va_arg requires a complete object type",
+        ),
+        (
+            "_Alignas(3) int value; int main(void) { return 0; }\n",
+            "alignment must be a power of two",
+        ),
+        (
+            "_Alignas(32) int value; int main(void) { return 0; }\n",
+            "alignment greater than 16 is not supported",
+        ),
+        (
+            "_Alignas(2) int *value; int main(void) { return 0; }\n",
+            "alignment specifier is weaker than the type's natural alignment",
+        ),
+        (
+            "_Alignas(16) int function(void); int main(void) { return 0; }\n",
+            "alignment specifier cannot be applied to a function",
+        ),
+        (
+            "int main(void) { int n = 3; _Alignas(16) int values[n]; return 0; }\n",
+            "alignment specifier on a variable length array is not supported",
+        ),
+        (
+            "struct S { _Alignas(8) int value : 3; }; int main(void) { return 0; }\n",
+            "alignment specifier cannot be used on a bit-field",
+        ),
+    ] {
+        assert_compile_failure(source, expected);
+    }
 }

@@ -477,25 +477,53 @@ impl Emitter<'_, '_> {
         at: usize,
     ) -> Result<Value, String> {
         let target_ty = self.ty(target);
+        if let Some(op) = op
+            && self.program.types.qualifiers(target_ty).is_atomic
+        {
+            return self.atomic_compound_assignment(op, op_ty, target_ty, target, value, at);
+        }
+        if let Some((base, offset, bit_field)) = self.bit_field_member(target) {
+            let address = self.bit_field_address(base, offset)?;
+            let Some(op) = op else {
+                let value = self.eval_scalar(value)?;
+                self.store_bit_field(address, target_ty, bit_field, value, false)?;
+                return self.load_bit_field(address, target_ty, bit_field);
+            };
+            let old = self.load_bit_field(address, target_ty, bit_field)?;
+            let result = self.compound_update(op, op_ty, target_ty, old, value, at)?;
+            self.store_bit_field(address, target_ty, bit_field, result, false)?;
+            return Ok(result);
+        }
         let destination = self.storage_of(target)?;
         let Some(op) = op else {
             let value = self.eval_scalar(value)?;
             self.store_location(destination, target_ty, value)?;
             return Ok(value);
         };
+        let old = self.load_location(destination, target_ty)?;
+        let result = self.compound_update(op, op_ty, target_ty, old, value, at)?;
+        self.store_location(destination, target_ty, result)?;
+        Ok(result)
+    }
+
+    fn compound_update(
+        &mut self,
+        op: BinaryOp,
+        op_ty: TypeId,
+        target_ty: TypeId,
+        old: Value,
+        value: ExprId,
+        at: usize,
+    ) -> Result<Value, String> {
         if self.program.types.is_pointer(target_ty) {
-            let old = self.load_location(destination, target_ty)?;
             let right = self.eval_scalar(value)?;
             let scaled = self.scale_pointer_index(value, right, self.ty(value), target_ty, at)?;
-            let new = if op == BinaryOp::Add {
+            return Ok(if op == BinaryOp::Add {
                 self.builder.ins().iadd(old, scaled)
             } else {
                 self.builder.ins().isub(old, scaled)
-            };
-            self.store_location(destination, target_ty, new)?;
-            return Ok(new);
+            });
         }
-        let old = self.load_location(destination, target_ty)?;
         let old = self.convert_scalar(old, target_ty, op_ty, at)?;
         let right_ty = self.ty(value);
         let right = self.eval_scalar(value)?;
@@ -561,7 +589,6 @@ impl Emitter<'_, '_> {
             }
         };
         let result = self.convert_scalar(result, op_ty, target_ty, at)?;
-        self.store_location(destination, target_ty, result)?;
         Ok(result)
     }
 
@@ -573,6 +600,56 @@ impl Emitter<'_, '_> {
         at: usize,
     ) -> Result<Value, String> {
         let target_ty = self.ty(target);
+        if self.program.types.qualifiers(target_ty).is_atomic {
+            let destination = self.storage_of(target)?;
+            let LocalLocation::Address(address) = destination else {
+                return Err(self.frontend.error(at, "atomic object is not addressable"));
+            };
+            let op = if delta > 0 {
+                ir::AtomicRmwOp::Add
+            } else {
+                ir::AtomicRmwOp::Sub
+            };
+            if self.program.types.is_pointer(target_ty) {
+                let size = self
+                    .program
+                    .types
+                    .pointee(target_ty)
+                    .and_then(|element| self.program.types.size_of(element))
+                    .ok_or_else(|| {
+                        self.frontend
+                            .error(at, "atomic pointer has an incomplete element type")
+                    })?;
+                let amount = i64::from(delta) * size as i64;
+                let input = self.builder.ins().iconst(types::I64, amount);
+                let old = self.atomic_rmw(address, target_ty, op, input)?;
+                let new = self.builder.ins().iadd_imm_s(old, amount);
+                return Ok(if prefix { new } else { old });
+            }
+            if !self.program.types.is_integer(target_ty)
+                || matches!(self.program.types.kind(target_ty), TypeKind::Bool)
+            {
+                return Err(self
+                    .frontend
+                    .error(at, "atomic increment of this type is not supported"));
+            }
+            let ir_ty = self.ir_type(target_ty)?;
+            let input = self.builder.ins().iconst(ir_ty, i64::from(delta));
+            let old = self.atomic_rmw(address, target_ty, op, input)?;
+            let new = self.builder.ins().iadd_imm_s(old, i64::from(delta));
+            return Ok(if prefix { new } else { old });
+        }
+        if let Some((base, offset, bit_field)) = self.bit_field_member(target) {
+            let address = self.bit_field_address(base, offset)?;
+            let old = self.load_bit_field(address, target_ty, bit_field)?;
+            let new = if matches!(self.program.types.kind(target_ty), TypeKind::Bool) {
+                self.builder.ins().iconst(types::I8, i64::from(delta > 0))
+            } else {
+                self.builder.ins().iadd_imm_s(old, i64::from(delta))
+            };
+            self.store_bit_field(address, target_ty, bit_field, new, false)?;
+            return Ok(if prefix { new } else { old });
+        }
         let destination = self.storage_of(target)?;
         let old = self.load_location(destination, target_ty)?;
         let new = match self.program.types.kind(target_ty).clone() {
@@ -617,5 +694,97 @@ impl Emitter<'_, '_> {
         self.store_location(destination, target_ty, new)?;
         let _ = at;
         Ok(if prefix { new } else { old })
+    }
+
+    fn atomic_rmw(
+        &mut self,
+        address: Value,
+        ty: TypeId,
+        op: ir::AtomicRmwOp,
+        input: Value,
+    ) -> Result<Value, String> {
+        let ir_ty = self.ir_type(ty)?;
+        let flags = self.mem_flags_for(ty);
+        Ok(self
+            .builder
+            .ins()
+            .atomic_rmw(ir_ty, flags, op, address, input))
+    }
+
+    fn atomic_compound_assignment(
+        &mut self,
+        op: BinaryOp,
+        _op_ty: TypeId,
+        target_ty: TypeId,
+        target: ExprId,
+        value: ExprId,
+        at: usize,
+    ) -> Result<Value, String> {
+        let destination = self.storage_of(target)?;
+        let LocalLocation::Address(address) = destination else {
+            return Err(self.frontend.error(at, "atomic object is not addressable"));
+        };
+        let right_ty = self.ty(value);
+        let right = self.eval_scalar(value)?;
+        if self.program.types.is_pointer(target_ty) {
+            let scaled = self.scale_pointer_index(value, right, right_ty, target_ty, at)?;
+            let rmw_op = match op {
+                BinaryOp::Add => ir::AtomicRmwOp::Add,
+                BinaryOp::Subtract => ir::AtomicRmwOp::Sub,
+                _ => {
+                    return Err(self
+                        .frontend
+                        .error(at, "invalid atomic pointer compound assignment"));
+                }
+            };
+            let old = self.atomic_rmw(address, target_ty, rmw_op, scaled)?;
+            return Ok(if op == BinaryOp::Add {
+                self.builder.ins().iadd(old, scaled)
+            } else {
+                self.builder.ins().isub(old, scaled)
+            });
+        }
+        if !self.program.types.is_integer(target_ty)
+            || matches!(self.program.types.kind(target_ty), TypeKind::Bool)
+        {
+            return Err(self.frontend.error(
+                at,
+                "atomic compound assignment is only supported for integer and pointer types",
+            ));
+        }
+        let right = self.convert_scalar(right, right_ty, target_ty, at)?;
+        let rmw_op = match op {
+            BinaryOp::Add => ir::AtomicRmwOp::Add,
+            BinaryOp::Subtract => ir::AtomicRmwOp::Sub,
+            BinaryOp::BitAnd => ir::AtomicRmwOp::And,
+            BinaryOp::BitOr => ir::AtomicRmwOp::Or,
+            BinaryOp::BitXor => ir::AtomicRmwOp::Xor,
+            _ => {
+                return Err(self
+                    .frontend
+                    .error(at, "atomic compound assignment supports +, -, &, |, and ^"));
+            }
+        };
+        let old = self.atomic_rmw(address, target_ty, rmw_op, right)?;
+        let result = match op {
+            BinaryOp::Add => self.builder.ins().iadd(old, right),
+            BinaryOp::Subtract => self.builder.ins().isub(old, right),
+            BinaryOp::BitAnd => self.builder.ins().band(old, right),
+            BinaryOp::BitOr => self.builder.ins().bor(old, right),
+            BinaryOp::BitXor => self.builder.ins().bxor(old, right),
+            _ => unreachable!(),
+        };
+        Ok(result)
+    }
+
+    fn bit_field_member(&self, expression: ExprId) -> Option<(ExprId, usize, BitField)> {
+        match &self.expr(expression).kind {
+            hir::ExprKind::Member {
+                base,
+                offset,
+                bit_field: Some(bit_field),
+            } => Some((*base, *offset, *bit_field)),
+            _ => None,
+        }
     }
 }
