@@ -249,6 +249,81 @@ fn encode_windows_unwind(info: &WinUnwindInfo) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Decode `sub rsp, imm` (modrm `0xEC`) or `add rsp, imm` (modrm `0xC4`).
+fn rsp_adjustment(code: &[u8], cursor: usize, modrm: u8) -> Option<(u32, usize)> {
+    let prefix = code.get(cursor..cursor + 3)?;
+    if prefix[0] != 0x48 || prefix[2] != modrm {
+        return None;
+    }
+    match prefix[1] {
+        0x81 => {
+            let bytes = code.get(cursor + 3..cursor + 7)?;
+            Some((
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                cursor + 7,
+            ))
+        }
+        0x83 => Some((u32::from(*code.get(cursor + 3)?), cursor + 4)),
+        _ => None,
+    }
+}
+
+/// Advance past Cranelift's inline stack-probe sequence, if one is present.
+/// The sequence touches every guard page and then restores RSP, so it has no
+/// persistent allocation for the unwind description.
+fn skip_inline_probestack(code: &[u8], cursor: &mut usize) -> Result<bool, String> {
+    let start = *cursor;
+    // Cranelift uses a loop (with R11 as the lower bound) for more than four
+    // guard pages and unrolled probes for one to four pages.
+    if code.get(start..start + 3) == Some(&[0x49, 0x89, 0xE3]) {
+        let bytes = code
+            .get(start..start + 40)
+            .ok_or_else(|| "truncated Windows stack probe".to_string())?;
+        if bytes[3..6] != [0x49, 0x81, 0xEB]
+            || bytes[10..13] != [0x48, 0x81, 0xEC]
+            || bytes[17..24] != [0xC7, 0x04, 0x24, 0, 0, 0, 0]
+            || bytes[24..27] != [0x4C, 0x3B, 0xDC]
+            || bytes[27..29] != [0x0F, 0x85]
+            || bytes[33..36] != [0x48, 0x81, 0xC4]
+        {
+            return Err("unrecognized Windows stack probe".into());
+        }
+        let frame = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        let guard = u32::from_le_bytes([bytes[13], bytes[14], bytes[15], bytes[16]]);
+        let restored = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+        if guard == 0 || frame != restored {
+            return Err("invalid Windows stack probe allocation".into());
+        }
+        *cursor = start + 40;
+        return Ok(true);
+    }
+
+    let mut position = start;
+    let mut guard = None;
+    let mut probes = 0u32;
+    while let Some((size, end)) = rsp_adjustment(code, position, 0xEC) {
+        if code.get(end..end + 7) != Some(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]) {
+            break;
+        }
+        if guard.is_some_and(|guard| guard != size) {
+            return Err("inconsistent Windows stack probe page size".into());
+        }
+        guard = Some(size);
+        probes += 1;
+        position = end + 7;
+    }
+    if probes == 0 {
+        return Ok(false);
+    }
+    let (restored, end) = rsp_adjustment(code, position, 0xC4)
+        .ok_or_else(|| "truncated Windows stack probe restore".to_string())?;
+    if u64::from(restored) != u64::from(guard.unwrap()) * u64::from(probes) {
+        return Err("invalid Windows stack probe restore".into());
+    }
+    *cursor = end;
+    Ok(true)
+}
+
 /// Cranelift's Windows unwinder records a virtual frame below `RBP` that omits
 /// fixed stack storage from the unwind stream. RtlUnwind needs the real stack
 /// pointer at every step, so rewrite the prologue description to the layout the
@@ -264,6 +339,11 @@ fn rewrite_windows_unwind(original: &[u8], machine_code: &[u8]) -> Result<Vec<u8
     }
     let mut adjustments = Vec::new();
     let mut cursor = 4usize;
+    // Cranelift's inline probestack touches the guard pages before it emits the
+    // real stack allocation. It leaves RSP unchanged afterwards and has no
+    // persistent frame state, so skip it when looking for the allocation that
+    // the unwind codes must describe.
+    skip_inline_probestack(machine_code, &mut cursor)?;
     loop {
         if cursor + 7 <= machine_code.len()
             && machine_code[cursor..cursor + 3] == [0x48, 0x81, 0xec]
@@ -417,4 +497,39 @@ pub(super) fn emit(
     functions: &[FunctionUnwind],
 ) -> Result<(), String> {
     emit_windows_unwind(product, functions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_inline_probestack;
+
+    const LOOP_PROBE: [u8; 40] = [
+        0x49, 0x89, 0xE3, // mov r11, rsp
+        0x49, 0x81, 0xEB, 0x00, 0x80, 0x00, 0x00, // sub r11, 32768
+        0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, // sub rsp, 4096
+        0xC7, 0x04, 0x24, 0, 0, 0, 0, // mov dword ptr [rsp], 0
+        0x4C, 0x3B, 0xDC, // cmp r11, rsp
+        0x0F, 0x85, 0xE9, 0xFF, 0xFF, 0xFF, // jne loop
+        0x48, 0x81, 0xC4, 0x00, 0x80, 0x00, 0x00, // add rsp, 32768
+    ];
+
+    #[test]
+    fn skips_cranelift_stack_probe_loop() {
+        let mut cursor = 0;
+        assert!(skip_inline_probestack(&LOOP_PROBE, &mut cursor).unwrap());
+        assert_eq!(cursor, LOOP_PROBE.len());
+    }
+
+    #[test]
+    fn skips_unrolled_cranelift_stack_probes() {
+        let mut code = Vec::new();
+        for _ in 0..2 {
+            code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00]);
+            code.extend_from_slice(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]);
+        }
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x00, 0x20, 0x00, 0x00]);
+        let mut cursor = 0;
+        assert!(skip_inline_probestack(&code, &mut cursor).unwrap());
+        assert_eq!(cursor, code.len());
+    }
 }

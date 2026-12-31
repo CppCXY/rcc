@@ -89,6 +89,18 @@ fn object(
     flags
         .set("tls_model", tls_model)
         .map_err(|error| format!("invalid TLS model: {error}"))?;
+    if options.target.contains("windows") {
+        // Windows grows the stack through guard pages, so a function whose
+        // frame crosses a page boundary must touch each page before moving the
+        // stack pointer past it. Use Cranelift's inline probe sequence so no
+        // helper symbol is required from the linker or C runtime.
+        flags
+            .set("enable_probestack", "true")
+            .map_err(|error| format!("cannot enable stack probing: {error}"))?;
+        flags
+            .set("probestack_strategy", "inline")
+            .map_err(|error| format!("cannot select inline stack probing: {error}"))?;
+    }
     // Computed-goto dispatch loops are huge irreducible loops with many local
     // stack slots. Hoisting their address computations to the loop preheader
     // keeps dozens of stack addresses live across the interpreter iteration,
