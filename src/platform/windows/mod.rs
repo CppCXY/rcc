@@ -109,8 +109,10 @@ impl Platform for WindowsPlatform {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::windows::TARGET_MACROS;
+
     #[test]
     fn target_macros_keep_ucrt_nonstandard_names() {
-        assert!(super::TARGET_MACROS.contains("#define _CRT_DECLARE_NONSTDC_NAMES 1\n"));
+        assert!(TARGET_MACROS.contains("#define _CRT_DECLARE_NONSTDC_NAMES 1\n"));
     }
 }
