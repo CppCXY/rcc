@@ -2612,6 +2612,23 @@ int main(void) {
 }
 
 #[test]
+fn supports_static_assertions() {
+    let run = compile_and_run_source(
+        r#"_Static_assert(sizeof(int) == 4, "int width");
+static_assert(sizeof(long long) == 8, "long long width");
+
+int main(void) {
+    _Static_assert(1 == 1, "always true");
+    int value = 3;
+    _Static_assert(sizeof(value) == 4, "declared size");
+    return value - 3;
+}
+"#,
+    );
+    assert_eq!(run.status.code(), Some(0));
+}
+
+#[test]
 fn rejects_invalid_uses_of_the_added_syntax() {
     for (source, expected) in [
         (
@@ -2689,6 +2706,14 @@ fn rejects_invalid_uses_of_the_added_syntax() {
         (
             "int main(void) { _Atomic double x = 1.0; return (int)__atomic_fetch_add(&x, 1.0, 0); }\n",
             "requires an integer object other than _Bool",
+        ),
+        (
+            "_Static_assert(sizeof(int) == 2, \"bad int size\"); int main(void) { return 0; }\n",
+            "static assertion failed: \"bad int size\"",
+        ),
+        (
+            "int main(void) { int value = 1; _Static_assert(value, \"not constant\"); return 0; }\n",
+            "not a constant expression",
         ),
         (
             "int main(void) { _Thread_local int value = 1; return value; }\n",

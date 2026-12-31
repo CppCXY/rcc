@@ -49,6 +49,10 @@ Blocks, `if`/`else`, `while`, `do`/`while`, `for`, `switch`/`case`/`default`
 with fallthrough, `break`, `continue`, `goto` and labels, declarations, and
 `return`.
 
+`_Static_assert` and the `static_assert` spelling are evaluated during
+compilation; a false constant condition is reported together with the supplied
+message.
+
 ## Functions and calling conventions
 
 - Ordinary and recursive functions, indirect calls, function pointers, and

@@ -3,8 +3,8 @@ use cpp_parser::{CppKind, CppSyntaxKind as K, CppSyntaxNode};
 
 use super::decl::ArrayBound;
 use super::{
-    Lowerer, Scope, StmtKind, SwitchContext, Tok, child, children, direct_tokens, identifier,
-    is_kind, is_trivia, offset, single_child,
+    Lowerer, Scope, StmtKind, SwitchContext, Tok, all_tokens, child, children, direct_tokens,
+    identifier, is_kind, is_trivia, offset, single_child,
 };
 use crate::ir::types::TypeKind;
 use crate::ir::{ExprId, Initializer, Local, LocalStorage, StmtId};
@@ -23,6 +23,10 @@ impl Lowerer<'_> {
             }
             CppKind::Syntax(K::TypedefDecl) => {
                 self.typedef_declaration(node)?;
+                Ok(self.add_stmt(StmtKind::Empty, at))
+            }
+            CppKind::Syntax(K::DeclStat) => {
+                self.static_assertion(node)?;
                 Ok(self.add_stmt(StmtKind::Empty, at))
             }
             CppKind::Syntax(K::ExpressionStat) => {
@@ -135,6 +139,51 @@ impl Lowerer<'_> {
         }
         self.scopes.pop();
         Ok(self.add_stmt(StmtKind::Block(statements), at))
+    }
+
+    pub(super) fn static_assertion(&mut self, node: &CppSyntaxNode) -> Result<(), String> {
+        if !direct_tokens(node)
+            .any(|token| token.kind() == CppKind::Token(Tok::StaticAssertKeyword))
+        {
+            return Err(self.error(node, "unsupported declaration statement"));
+        }
+        let argument = node
+            .children()
+            .next()
+            .ok_or_else(|| self.error(node, "static assertion has no condition"))?;
+        let (condition, message) =
+            if direct_tokens(&argument).any(|token| token.kind() == CppKind::Token(Tok::Comma)) {
+                let mut parts = argument.children();
+                let condition = parts
+                    .next()
+                    .ok_or_else(|| self.error(&argument, "static assertion has no condition"))?;
+                let message = parts
+                    .next()
+                    .ok_or_else(|| self.error(&argument, "static assertion has no message"))?;
+                if parts.next().is_some() {
+                    return Err(self.error(&argument, "malformed static assertion"));
+                }
+                (condition, Some(message))
+            } else {
+                (argument, None)
+            };
+        let expression = self.expression(&condition)?;
+        let value = self.const_int(expression)?;
+        if value != 0 {
+            return Ok(());
+        }
+        let message = message.map(|message| {
+            all_tokens(&message)
+                .filter(|token| !is_trivia(token))
+                .map(|token| token.text().to_string())
+                .collect::<String>()
+        });
+        match message {
+            Some(message) if !message.is_empty() => {
+                Err(self.error(node, format!("static assertion failed: {message}")))
+            }
+            _ => Err(self.error(node, "static assertion failed")),
+        }
     }
 
     fn local_declaration(&mut self, node: &CppSyntaxNode) -> Result<StmtId, String> {

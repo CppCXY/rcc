@@ -150,6 +150,7 @@ impl Lowerer<'_> {
         match node.kind() {
             CppKind::Syntax(K::TypedefDecl) => self.typedef_declaration(node),
             CppKind::Syntax(K::Declaration | K::FunctionDef) => self.user_declaration(node),
+            CppKind::Syntax(K::DeclStat) => self.static_assertion(node),
             CppKind::Syntax(K::EmptyStat | K::AttributeList) => Ok(()),
             _ => Err(self.error(node, format!("unsupported top-level {:?}", node.kind()))),
         }
