@@ -11,7 +11,11 @@ use crate::lower;
 use crate::opt;
 use crate::platform::{self, AbiKind, Platform};
 
-const VERSION: &str = "rcc 0.1.0 (experimental C compiler)";
+const VERSION: &str = concat!(
+    "rcc ",
+    env!("CARGO_PKG_VERSION"),
+    " (experimental C compiler)"
+);
 
 const USAGE: &str = "\
 usage: rcc [options] file...

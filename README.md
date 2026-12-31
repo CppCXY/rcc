@@ -48,6 +48,14 @@ See [Usage](docs/usage.md) for prerequisites and examples, and
 
 ## Quick start
 
+The crates.io package is named `rcc-rs`; it installs the `rcc` executable:
+
+```sh
+cargo install rcc-rs
+```
+
+To build the compiler from this checkout:
+
 ```sh
 cargo build --release
 

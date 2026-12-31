@@ -24,6 +24,15 @@ selection are documented in [Platforms](platforms.md).
 
 ## Build and check
 
+The crates.io package is named `rcc-rs`, while the installed executable keeps
+the name `rcc`:
+
+```sh
+cargo install rcc-rs
+```
+
+To build from a checkout:
+
 ```sh
 cargo build --release
 cargo test --locked

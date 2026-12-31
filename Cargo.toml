@@ -1,5 +1,5 @@
 [package]
-name = "rcc"
+name = "rcc-rs"
 version = "0.1.0"
 edition = "2024"
 description = "A C compiler implemented in Rust"
@@ -9,6 +9,10 @@ repository = "https://github.com/CppCXY/rcc"
 readme = "README.md"
 keywords = ["c", "compiler"]
 categories = ["development-tools"]
+
+[[bin]]
+name = "rcc"
+path = "src/main.rs"
 
 [dependencies]
 cpp_parser = "0.7.4"
