@@ -4,9 +4,19 @@ This directory validates rcc against the official Lua implementation. The harnes
 builds the `lua` interpreter with rcc and runs Lua's own test suite from the
 matching upstream test archive.
 
+The repository-wide entry point is `python3 oss_test/run.py`; see the
+[OSS ecosystem test runner](../README.md) for suite selection and shared
+options. Lua remains available as a standalone command as well.
+
 ## Quick start
 
 From the repository root:
+
+```sh
+python oss_test/run.py lua
+```
+
+or run only the Lua harness directly:
 
 ```sh
 python oss_test/lua/run.py
@@ -19,7 +29,8 @@ The default run tests Lua 5.5.0. It needs:
 - network access on the first run to download Lua;
 - a Windows or Linux host, the targets supported by rcc.
 
-On Windows, `py -3 oss_test\lua\run.py` can be used instead.
+On Windows, use `py -3 oss_test/run.py lua` or
+`py -3 oss_test\lua\run.py`.
 
 ## What the script does
 
@@ -28,7 +39,8 @@ On Windows, `py -3 oss_test\lua\run.py` can be used instead.
    existing executable instead.
 2. Downloads the official Lua source and test-suite archives. They are separate
    downloads from `lua.org`, and both are verified against the SHA-256 values
-   listed below.
+   listed below. The shared download, verification, and extraction helpers live
+   in [`oss_test/lib.py`](../lib.py).
 3. Extracts the archives and compiles every `src/*.c` file except `luac.c` into
    one `lua` executable using rcc. On Windows no extra flags are needed; on Linux
    the harness passes `-DLUA_USE_LINUX` while compiling and `-lm -ldl` while

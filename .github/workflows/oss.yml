@@ -1,0 +1,30 @@
+name: OSS Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  oss-tests:
+    name: OSS tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+      - name: Run OSS test library unit tests
+        run: python3 -m unittest discover -s oss_test/tests -t . -v
+      - name: Run OSS test suites
+        run: python3 oss_test/run.py

@@ -75,3 +75,5 @@ cargo build --release
   environment variables, and linking.
 - [Testing](docs/testing.md): test coverage, optional fixtures, and CI
   workflows.
+- [OSS tests](oss_test/README.md): optional upstream ecosystem tests, including
+  the Linux-only OSS test workflow.
