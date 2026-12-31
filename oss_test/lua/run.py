@@ -4,7 +4,8 @@
 The script builds rcc, downloads and verifies the official Lua source and
 test-suite archives, compiles the Lua interpreter with rcc, and runs Lua's
 basic upstream test suite. Generated files stay in a work directory under
-target/ by default.
+target/ by default. On native Windows, files.lua is skipped in a generated test
+copy because it depends on POSIX /dev devices.
 """
 
 from __future__ import annotations
@@ -49,6 +50,9 @@ RELEASES = {
 DEFAULT_VERSION = "5.5.0"
 SUCCESS_MARKER = "final OK !!!"
 DOWNLOAD_ATTEMPTS = 3
+WINDOWS_TEST_NOTE = (
+    "native Windows: files.lua skipped by the harness because it depends on POSIX /dev devices"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -134,6 +138,33 @@ def ensure_extracted(
         )
 
 
+def prepare_windows_tests(tests_dir: Path, work_dir: Path, version: str) -> Path:
+    """Copy the test suite and skip files.lua, whose /dev tests need POSIX."""
+    adapted_dir = work_dir / f"lua-{version}-tests-windows"
+    if adapted_dir.is_dir():
+        shutil.rmtree(adapted_dir)
+    elif adapted_dir.exists():
+        adapted_dir.unlink()
+    shutil.copytree(tests_dir, adapted_dir)
+
+    all_lua = adapted_dir / "all.lua"
+    source = all_lua.read_text(encoding="utf-8")
+    call = "dofile('files.lua')\n"
+    if source.count(call) != 1:
+        raise RuntimeError(
+            f"cannot adapt Lua {version} tests for Windows: all.lua does not contain "
+            "the expected dofile('files.lua') call"
+        )
+    replacement = (
+        "-- skipped on native Windows by the rcc Lua harness: "
+        "files.lua needs POSIX /dev devices\n"
+    )
+    with all_lua.open("w", encoding="utf-8", newline="\n") as output:
+        output.write(source.replace(call, replacement))
+    print("adapted    all.lua: files.lua skipped on native Windows")
+    return adapted_dir
+
+
 def build_rcc(repo_root: Path) -> Path:
     print("building   rcc (cargo build --release --locked)", flush=True)
     try:
@@ -173,10 +204,13 @@ def run_command(
     )
 
 
-def save_log(path: Path, command: list[str], output: str) -> None:
+def save_log(path: Path, command: list[str], output: str, note: str | None = None) -> None:
     command_line = subprocess.list2cmdline(command)
+    header = f"$ {command_line}\n"
+    if note is not None:
+        header += f"# {note}\n"
     with path.open("w", encoding="utf-8", newline="\n") as log:
-        log.write(f"$ {command_line}\n\n{output}")
+        log.write(f"{header}\n{output}")
 
 
 def print_output_tail(output: str, lines: int) -> None:
@@ -238,7 +272,7 @@ def check_lua_version(lua: Path, version: str) -> None:
 
 
 def run_test_suite(
-    lua: Path, tests_dir: Path, log_path: Path, timeout: float
+    lua: Path, tests_dir: Path, log_path: Path, timeout: float, note: str | None = None
 ) -> None:
     command = [str(lua), "-e", "_U=true", "all.lua"]
     print(f"testing    Lua basic upstream suite ({tests_dir})", flush=True)
@@ -257,13 +291,13 @@ def run_test_suite(
         output = error.stdout or ""
         if isinstance(output, bytes):
             output = output.decode("utf-8", "replace")
-        save_log(log_path, command, output)
+        save_log(log_path, command, output, note)
         print_output_tail(output, 80)
         raise RuntimeError(
             f"Lua basic test suite timed out after {timeout:g} seconds; log: {log_path}"
         ) from None
     output = completed.stdout
-    save_log(log_path, command, output)
+    save_log(log_path, command, output, note)
     if completed.returncode != 0:
         print_output_tail(output, 80)
         raise RuntimeError(
@@ -347,15 +381,25 @@ def run(args: argparse.Namespace) -> int:
         tests_dir,
         ("all.lua", "math.lua", "constructs.lua"),
     )
+    test_dir = tests_dir
+    test_note = None
+    if platform == "windows":
+        test_dir = prepare_windows_tests(tests_dir, work_dir, version)
+        test_note = WINDOWS_TEST_NOTE
 
     rcc = resolve_rcc(repo_root, args.rcc)
     print(f"rcc        {describe_rcc(rcc)}")
 
     lua = build_lua(rcc, source_dir, build_dir, log_dir / "lua-build.log", platform)
     check_lua_version(lua, version)
-    run_test_suite(lua, tests_dir, log_dir / "basic-tests.log", args.timeout)
+    run_test_suite(
+        lua, test_dir, log_dir / "basic-tests.log", args.timeout, test_note
+    )
 
-    print(f"\nPASS: Lua {version} built with rcc and passed the upstream basic test suite.")
+    skipped = " (files.lua skipped on Windows)" if platform == "windows" else ""
+    print(
+        f"\nPASS: Lua {version} built with rcc and passed the upstream basic test suite{skipped}."
+    )
     return 0
 
 

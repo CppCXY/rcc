@@ -41,6 +41,8 @@ On Windows, `py -3 oss_test\lua\run.py` can be used instead.
    ```
 
    The run must exit with status 0 and contain the final `final OK !!!` marker.
+   Native Windows runs use a generated test copy with `files.lua` skipped; see
+   [Native Windows adaptation](#native-windows-adaptation).
 
 On a failure, the tail of the output is printed and the full log is kept. The
 process exits with a non-zero status, so the script can be used as a validation
@@ -58,6 +60,21 @@ The complete and internal suites are not run. They need the native helper
 libraries under `libs/` and a Lua rebuilt with `ltests`, which is a separate
 toolchain exercise.
 
+### Native Windows adaptation
+
+`files.lua` in the upstream Lua 5.5 test suites unconditionally opens
+`/dev/null` and `/dev/full` to test flushing. Those are POSIX devices and do not
+exist on native Windows, and the suite's `_U` and `_port` switches do not guard
+that part of the file. The rest of the suite is unaffected.
+
+On Windows, the harness therefore copies the extracted test tree to
+`lua-<version>-tests-windows/` and replaces the `dofile('files.lua')` line in the
+copy's `all.lua` with a comment. The downloaded archive and its verified
+extraction stay untouched, and every other test file runs unchanged. The
+adaptation is announced on the console, noted in the test log, and named in the
+final `PASS` line. Linux runs use the extracted suite directly without any
+patching.
+
 ## Files and caching
 
 The default work directory is `target/oss_test/lua`, which is already ignored by
@@ -68,6 +85,7 @@ target/oss_test/lua/
   downloads/               verified upstream archives
   lua-5.5.0/               extracted source
   lua-5.5.0-tests/         extracted test suite
+  lua-5.5.0-tests-windows/ generated Windows test copy (files.lua skipped)
   build/lua.exe            interpreter built by rcc
   logs/lua-build.log       exact rcc build command and compiler output
   logs/basic-tests.log     exact test command and full suite output
